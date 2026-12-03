@@ -1,0 +1,74 @@
+# DevOps Quizzer
+
+Turn a PDF into a native Telegram quiz with four answers and one correct choice. The Cloudflare Worker sends the PDF to Gemini for visual and text understanding, generates one question from the document, and publishes it with an explanation and a PDF page reference. Questions are in Persian by default.
+
+Uploading a readable PDF generates the first quiz and makes that PDF the source for future quizzes. An unreadable or oversized upload leaves the previous source available. If a replacement arrives while Gemini is processing a PDF, only a result that has already reached the publishing step can still appear. The configured Cron Trigger runs at `00:00`, `05:00`, `10:00`, `15:00`, and `20:00` UTC. Remove the trigger from `wrangler.jsonc` to use upload-only mode.
+
+## Deploy
+
+1. Install Node.js 24 and run `npm ci`. Create a [Telegram bot](https://core.telegram.org/bots/tutorial), add it to your channel as an administrator with permission to post messages, and get a [Gemini API key](https://aistudio.google.com/apikey).
+2. Set `name` in `wrangler.jsonc` to your Worker name. `devops-bot` matches the original Worker; use a different name for a separate installation. Run `npx wrangler login` and `npm run deploy` to provision the Worker and its SQLite-backed Durable Object.
+3. Generate a webhook secret with `openssl rand -hex 32`. Save each value below as a Worker secret. Use the channel's numeric ID, including its `-100` prefix. With an existing installation, it is the `chat_id` in a `pdf_pool` entry. With a fresh bot, send a channel post before registering a webhook, then read `channel_post.chat.id` via [getUpdates](https://core.telegram.org/bots/api#getupdates).
+
+   ```sh
+   npx wrangler secret put TELEGRAM_BOT_TOKEN
+   npx wrangler secret put GEMINI_API_KEY
+   npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
+   npx wrangler secret put QUIZ_CHAT_ID
+   ```
+
+4. Copy `.dev.vars.example` to `.dev.vars` and fill in the same `TELEGRAM_BOT_TOKEN` and `TELEGRAM_WEBHOOK_SECRET` locally. Register the webhook using the Worker origin from Wrangler. Telegram sends updates to `/telegram/webhook` and includes the secret in its request header.
+
+   ```sh
+   npm run webhook -- https://devops-bot.YOUR-SUBDOMAIN.workers.dev
+   ```
+
+5. Post a small, readable PDF as a document. Watch for a four-option quiz in the channel, vote, and check its answer and page reference. Post a PDF on another subject to check that the source switches. `npx wrangler tail` shows model selection, success, and sanitized failure codes.
+
+### Optional settings
+
+Set these in Worker variables or secrets. Run `npx wrangler secret put NAME` to set a secret and preserve the `keep_vars` setting when managing non-secret variables through the dashboard.
+
+| Name | Behavior |
+| --- | --- |
+| `PDF_UPLOAD_CHAT_ID` | Accept documents only in this numeric private chat ID. The owner must start the bot first. Quizzes still go to `QUIZ_CHAT_ID`. With this variable unset, the source is the quiz channel. |
+| `QUIZ_LANGUAGE` | `en` for English. The default is `fa` for Persian. |
+| `GEMINI_MODELS` | Up to four comma-separated model IDs, tried in order. The default is `gemini-4-hydrogen,gemini-3.8-flash,gemini-3.6-flash`. For more demanding material, put `gemini-4-carbon` first if it is available to your project. Access, quotas, and pricing depend on the Gemini project. [Google model catalog](https://aistudio.google.com/docs/models) |
+| `QUIZ_ADMIN_TOKEN` | An optional separate secret for `POST /test`. Generate a different value with `openssl rand -hex 32`. |
+
+An authenticated manual test uses the active PDF and publishes a real poll. `202` means queued. `409` means an existing job is busy or there is no PDF. Put `QUIZ_ADMIN_TOKEN` in your local shell environment and use the worker origin as `WORKER_ORIGIN`.
+
+```sh
+printf 'Authorization: Bearer %s\n' "$QUIZ_ADMIN_TOKEN" |
+  curl --fail-with-body -sS -X POST -H @- "$WORKER_ORIGIN/test"
+```
+
+### Replacing the previous Worker
+
+Keep the existing Telegram and Gemini secrets if they are valid. Add the webhook secret, set `QUIZ_CHAT_ID`, deploy and register the webhook again. Uploading the desired PDF is the quickest way to select it.
+
+To keep a legacy source before uploading a new one, add the existing KV namespace as an optional root-level Wrangler binding. Copy the real namespace ID from your Worker settings and keep it in your deployment configuration. On the first scheduled or manual request without an active PDF, the Worker selects the last `pdf_pool` entry that matches your quiz chat. The legacy namespace is read-only in this application.
+
+```jsonc
+"kv_namespaces": [{ "binding": "PDF_STORE", "id": "YOUR_EXISTING_NAMESPACE_ID" }]
+```
+
+## Limits and privacy
+
+- The hosted Telegram Bot API can download PDFs up to 20 MB. Gemini supports PDFs up to 1,000 pages. Text and readable scans are supported. Unlock encrypted PDFs before uploading, and split oversized documents. [Telegram file limits](https://core.telegram.org/bots/api#getfile) · [Gemini document processing](https://aistudio.google.com/docs/document-processing)
+- The Worker persists Telegram file references and a short question history. It sends PDFs to Google through the Files API, sets `store: false` on Gemini interactions, and attempts to delete temporary files after processing. Google expires Files API uploads after 48 hours. Review Google's data terms for your billing tier before uploading sensitive documents. [Gemini Files API](https://aistudio.google.com/docs/files) · [Gemini API terms](https://ai.google.dev/gemini-api/terms)
+- The webhook uses a shared secret and accepts PDFs from the configured source chat only. Keep credentials in Worker secrets or a gitignored `.dev.vars`. The public health endpoint returns only the service's liveness. `POST /test` requires a separate secret.
+
+## Local checks
+
+```sh
+npm ci
+npm test
+npm run check
+```
+
+The tests emulate the Worker and Durable Object locally and mock Telegram and Gemini. Run the deployment smoke test above to confirm that your Telegram account and Gemini project can publish a quiz.
+
+## راه‌اندازی سریع
+
+در Cloudflare نام Worker را در `wrangler.jsonc` تنظیم کنید و چهار Secret اصلی را طبق مراحل بالا بگذارید. سپس webhook را با آدرس عمومی Worker ثبت کنید و یک PDF متنی یا اسکن خوانا در کانال بفرستید. ربات باید ادمین کانال و مجاز به ارسال پیام باشد. یک PDF متفاوت بفرستید تا جایگزینی منبع را هم بررسی کنید. اگر می‌خواهید PDF را خصوصی به ربات بدهید و آزمون در کانال منتشر شود، `PDF_UPLOAD_CHAT_ID` را با شناسه عددی چت خصوصی تنظیم کنید.

@@ -1,0 +1,14 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "devops-bot",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-18",
+  "keep_vars": true,
+  "preview_urls": false,
+  "triggers": { "crons": ["0 */5 * * *"] },
+  "durable_objects": {
+    "bindings": [{ "name": "QUIZ_ROOM", "class_name": "QuizRoom" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["QuizRoom"] }],
+  "observability": { "logs": { "enabled": true, "invocation_logs": false } }
+}

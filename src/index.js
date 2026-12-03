@@ -1,0 +1,209 @@
+import { DurableObject } from "cloudflare:workers";
+import { makeQuiz } from "./gemini.js";
+import { AppError, errorDetails, readBody, secretMatches } from "./http.js";
+import { downloadPdf, pollOptions, telegram } from "./telegram.js";
+
+const STATE_KEY = "quiz";
+const MAX_UPDATE_BYTES = 64 * 1024;
+const CHAT_ID_PATTERN = /^-?[1-9]\d{0,15}$/;
+
+function room(env) {
+  if (!CHAT_ID_PATTERN.test(env.QUIZ_CHAT_ID) ||
+      (env.PDF_UPLOAD_CHAT_ID && !/^[1-9]\d{0,15}$/.test(env.PDF_UPLOAD_CHAT_ID)) ||
+      !env.TELEGRAM_BOT_TOKEN || !env.GEMINI_API_KEY) {
+    throw new AppError("service_not_configured");
+  }
+  return env.QUIZ_ROOM.getByName(String(env.QUIZ_CHAT_ID));
+}
+
+function pdfUpload(update, env) {
+  const post = env.PDF_UPLOAD_CHAT_ID ? update?.message : update?.channel_post;
+  const requiredChat = env.PDF_UPLOAD_CHAT_ID || env.QUIZ_CHAT_ID;
+  if ((env.PDF_UPLOAD_CHAT_ID && post?.chat?.type !== "private") ||
+      String(post?.chat?.id) !== String(requiredChat) ||
+      !Number.isSafeInteger(post?.message_id) || post.message_id < 1) return null;
+
+  const doc = post.document;
+  if (typeof doc?.file_id !== "string" || !doc.file_id || doc.file_id.length > 1024 ||
+      (doc.mime_type !== "application/pdf" && !/\.pdf$/i.test(doc.file_name ?? ""))) return null;
+  return {
+    fileId: doc.file_id,
+    fileSize: Number(doc.file_size) || 0,
+    chatId: String(post.chat.id),
+    messageId: post.message_id,
+  };
+}
+
+function json(body, status = 200) {
+  return Response.json(body, { status, headers: { "cache-control": "no-store" } });
+}
+
+export default {
+  async fetch(request, env) {
+    const { pathname } = new URL(request.url);
+    try {
+      if (request.method === "GET" && pathname === "/") return json({ status: "ok" });
+
+      if (request.method === "POST" && pathname === "/telegram/webhook") {
+        const secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
+        if (!(await secretMatches(env.TELEGRAM_WEBHOOK_SECRET, secret))) {
+          return json({ status: "unauthorized" }, 401);
+        }
+        let update;
+        try {
+          const body = await readBody(request, MAX_UPDATE_BYTES, "update_too_large");
+          update = JSON.parse(await body.text());
+        } catch (error) {
+          return error instanceof AppError ? json({ status: "too_large" }, 413) : json({ status: "invalid_json" }, 400);
+        }
+        const quizRoom = room(env);
+        const source = pdfUpload(update, env);
+        if (source) await quizRoom.acceptPdf(source);
+        return json({ status: "ok" });
+      }
+
+      if (request.method === "POST" && pathname === "/test") {
+        if (!env.QUIZ_ADMIN_TOKEN) return json({ status: "not_found" }, 404);
+        const authorization = request.headers.get("Authorization");
+        if (!(await secretMatches(`Bearer ${env.QUIZ_ADMIN_TOKEN}`, authorization))) {
+          return json({ status: "unauthorized" }, 401);
+        }
+        const status = await room(env).enqueueQuiz();
+        return json({ status }, status === "queued" ? 202 : 409);
+      }
+
+      return json({ status: "not_found" }, 404);
+    } catch (error) {
+      console.error("Request failed", errorDetails(error));
+      return json({ status: "unavailable" }, 503);
+    }
+  },
+
+  async scheduled(controller, env) {
+    await room(env).enqueueQuiz(controller.scheduledTime);
+  },
+};
+
+const failureMessages = {
+  pdf_too_large: ["سقف دانلود تلگرام ۲۰ مگابایت است. لطفاً PDF را کوچک‌تر کنید.", "Telegram can download up to 20 MB. Please send a smaller PDF."],
+  invalid_pdf: ["این فایل PDF معتبر نیست. لطفاً نسخه سالم را بفرستید.", "This file does not look like a PDF. Please send a valid copy."],
+  unusable_pdf: ["سند برای ساخت سؤال قابل‌خواندن نیست یا محتوای کافی ندارد. نسخه بدون رمز و خوانا را بفرستید.", "The PDF is unreadable or has insufficient content. Please send a readable, unlocked copy."],
+  telegram_file_unavailable: ["تلگرام نتوانست فایل را تحویل دهد. لطفاً PDF را دوباره بفرستید.", "Telegram could not return the file. Please upload the PDF again."],
+  telegram_sendPoll: ["ارسال آزمون به تلگرام تأیید نشد. دسترسی ربات و پیام‌های کانال را بررسی کنید.", "Telegram did not confirm delivery. Check the bot's permissions and channel messages."],
+};
+
+export class QuizRoom extends DurableObject {
+  running = false;
+
+  async acceptPdf(source) {
+    const storage = this.ctx.storage;
+    const state = await storage.get(STATE_KEY) ?? {};
+    const last = state.lastUpload;
+    if (last?.chatId === source.chatId && last.messageId >= source.messageId) return;
+
+    state.lastUpload = { chatId: source.chatId, messageId: source.messageId };
+    state.pending = { id: crypto.randomUUID(), source, reason: "upload" };
+    // Consecutive storage writes are committed together by the SQLite-backed object.
+    await Promise.all([storage.put(STATE_KEY, state), storage.setAlarm(Date.now())]);
+  }
+
+  async enqueueQuiz(scheduledTime) {
+    const storage = this.ctx.storage;
+    let state = await storage.get(STATE_KEY) ?? {};
+    let legacySource;
+    if (!state.active && !state.pending && !this.running && this.env.PDF_STORE) {
+      legacySource = await this.#legacySource();
+      state = await storage.get(STATE_KEY) ?? {};
+    }
+    if (scheduledTime && scheduledTime <= (state.lastCronTime ?? 0)) return "already_queued";
+    if (state.pending || this.running) return "busy";
+    const source = state.active ?? legacySource;
+    if (!source) return "no_pdf";
+
+    const reason = scheduledTime ? "scheduled" : "manual";
+    if (scheduledTime) state.lastCronTime = scheduledTime;
+    state.pending = { id: crypto.randomUUID(), source, reason };
+    await Promise.all([storage.put(STATE_KEY, state), storage.setAlarm(Date.now())]);
+    return "queued";
+  }
+
+  async #legacySource() {
+    const pool = await this.env.PDF_STORE.get("pdf_pool", "json");
+    if (!Array.isArray(pool)) return undefined;
+    const latest = pool.findLast((file) =>
+      typeof file?.file_id === "string" && file.file_id && String(file.chat_id) === String(this.env.QUIZ_CHAT_ID),
+    );
+    return latest && { fileId: latest.file_id };
+  }
+
+  async alarm() {
+    if (this.running) return;
+    this.running = true;
+    const storage = this.ctx.storage;
+    let job;
+    try {
+      const state = await storage.get(STATE_KEY);
+      job = state?.pending;
+      if (job) await this.#runQuiz(job, state);
+    } finally {
+      this.running = false;
+      const current = (await storage.get(STATE_KEY))?.pending;
+      if (job && current && current.id !== job.id) await storage.setAlarm(Date.now());
+    }
+  }
+
+  async #runQuiz(job, state) {
+    let result;
+    try {
+      const pdf = await downloadPdf(this.env, job.source);
+      const recent = state.active?.fileId === job.source.fileId ? state.recentQuestions : [];
+      result = await makeQuiz(this.env, pdf, recent);
+    } catch (error) {
+      if (await this.#finishJob(job)) await this.#reportFailure(job, error);
+      return;
+    }
+
+    // Claim publication in storage before calling Telegram, which has no idempotency key.
+    // A replacement upload can cancel this result until that claim is committed.
+    if (!(await this.#finishJob(job, result.quiz.question))) return;
+    const chatId = this.env.QUIZ_CHAT_ID;
+    try {
+      await telegram(this.env, "sendPoll", { chat_id: chatId, ...pollOptions(result.quiz, this.env.QUIZ_LANGUAGE ?? "fa") });
+      console.info("Quiz published", { reason: job.reason, model: result.model });
+    } catch (error) {
+      await this.#reportFailure(job, error);
+    }
+  }
+
+  async #finishJob(job, question) {
+    const storage = this.ctx.storage;
+    const state = await storage.get(STATE_KEY);
+    if (state?.pending?.id !== job.id) return false;
+    delete state.pending;
+    if (question) {
+      const recent = state.active?.fileId === job.source.fileId ? state.recentQuestions ?? [] : [];
+      state.active = { fileId: job.source.fileId };
+      state.recentQuestions = [question, ...recent.filter((item) => item !== question)].slice(0, 6);
+    }
+    await storage.put(STATE_KEY, state);
+    return true;
+  }
+
+  async #reportFailure(job, error) {
+    const details = errorDetails(error);
+    console.warn("Quiz failed", { reason: job.reason, ...details });
+    if (job.reason === "scheduled") return;
+    const localized = failureMessages[details.code] ?? [
+      "ساخت آزمون انجام نشد. تنظیمات و گزارش Worker را بررسی کنید.",
+      "The quiz could not be generated. Check the Worker configuration and logs.",
+    ];
+    try {
+      await telegram(this.env, "sendMessage", {
+        chat_id: job.source.chatId ?? this.env.PDF_UPLOAD_CHAT_ID ?? this.env.QUIZ_CHAT_ID,
+        text: localized[this.env.QUIZ_LANGUAGE === "en" ? 1 : 0],
+      });
+    } catch (notificationError) {
+      console.warn("Failure notification could not be sent", errorDetails(notificationError));
+    }
+  }
+}

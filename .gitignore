@@ -1,0 +1,14 @@
+node_modules/
+.wrangler/
+.dev.vars*
+!.dev.vars.example
+.env*
+!.env.example
+*.[pP][dD][fF]
+*.pem
+*.key
+coverage/
+.DS_Store
+.aws/
+.agents/
+.codex/
