@@ -2,7 +2,7 @@
 
 Turn a PDF into a native Telegram quiz with four answers and one correct choice. The poll description names the source PDF. The answer explanation identifies the physical PDF page and the supporting section, table, figure, or paragraph. Telegram shows the explanation after an incorrect answer or when the reader taps the light-bulb icon. Questions are in Persian by default.
 
-Uploading a readable PDF generates the first quiz and makes that PDF the source for future quizzes. An unreadable or oversized upload leaves the previous source available. If a replacement arrives while Gemini is processing a PDF, only a result that has already reached the publishing step can still appear. The configured Cron Trigger runs at `00:00`, `05:00`, `10:00`, `15:00`, and `20:00` UTC. Remove the trigger from `wrangler.jsonc` to use upload-only mode.
+Uploading a readable PDF generates the first quiz and makes that PDF the source for future quizzes. Temporary Gemini failures keep the upload queued for up to two retries. An unreadable or oversized upload leaves the previous source available. If a replacement arrives while Gemini is processing a PDF, only a result that has already reached the publishing step can still appear. The configured Cron Trigger runs at `00:00`, `05:00`, `10:00`, `15:00`, and `20:00` UTC. Remove the trigger from `wrangler.jsonc` to use upload-only mode.
 
 ## Deploy
 

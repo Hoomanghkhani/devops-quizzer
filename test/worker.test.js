@@ -230,3 +230,19 @@ test("polling acknowledges queued updates and makes only the latest authorized P
   assert.deepEqual(calls.downloads, ["fresh"]);
   assert.equal(calls.polls[0].description, "منبع: fresh.pdf");
 });
+
+test("keeps a PDF queued after a Gemini outage and accepts a newer replacement", async (t) => {
+  const { runtime, calls } = initialize(t, {
+    generate(_payload, pdf) {
+      if (pdf === "waiting") return Response.json({}, { status: 503 });
+    },
+  });
+  await upload(runtime, "waiting", 1);
+  await waitFor(() => calls.deletes === 1);
+  assert.deepEqual(await (await manual(runtime)).json(), { status: "busy" });
+  assert.deepEqual(calls.warnings, []);
+
+  await upload(runtime, "replacement", 2);
+  await waitFor(() => calls.polls.length === 1);
+  assert.deepEqual(calls.downloads, ["waiting", "replacement"]);
+});

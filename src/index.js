@@ -7,6 +7,8 @@ const STATE_KEY = "quiz";
 const TELEGRAM_CURSOR_KEY = "telegram_cursor";
 const TELEGRAM_POLL_CRON = "* * * * *";
 const TELEGRAM_QUEUE_RETENTION_MS = 24 * 60 * 60 * 1000;
+const GEMINI_RETRY_DELAYS_MS = [30_000, 120_000];
+const RETRYABLE_GEMINI_STAGES = new Set(["gemini_upload", "gemini_file_status", "gemini_file_not_ready", "gemini_generate"]);
 const MAX_UPDATE_BYTES = 64 * 1024;
 const CHAT_ID_PATTERN = /^-?[1-9]\d{0,15}$/;
 
@@ -203,6 +205,18 @@ export class QuizRoom extends DurableObject {
       const recent = state.active?.fileId === job.source.fileId ? state.recentQuestions : [];
       result = await makeQuiz(this.env, pdf, recent);
     } catch (error) {
+      const { code, status } = errorDetails(error);
+      const retryDelay = GEMINI_RETRY_DELAYS_MS[job.retryCount ?? 0];
+      if (retryDelay && RETRYABLE_GEMINI_STAGES.has(code) && (status === 0 || status === 429 || status >= 500)) {
+        const storage = this.ctx.storage;
+        const latest = await storage.get(STATE_KEY);
+        if (latest?.pending?.id !== job.id) return;
+        const retryCount = (job.retryCount ?? 0) + 1;
+        latest.pending = { ...job, retryCount };
+        await Promise.all([storage.put(STATE_KEY, latest), storage.setAlarm(Date.now() + retryDelay)]);
+        console.warn("Quiz retry scheduled", { reason: job.reason, code, status, retryCount });
+        return;
+      }
       if (await this.#finishJob(job)) await this.#reportFailure(job, error);
       return;
     }
