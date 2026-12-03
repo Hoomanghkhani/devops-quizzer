@@ -43,6 +43,10 @@ printf 'Authorization: Bearer %s\n' "$QUIZ_ADMIN_TOKEN" |
   curl --fail-with-body -sS -X POST -H @- "$WORKER_ORIGIN/test"
 ```
 
+### Polling when Telegram cannot reach the webhook
+
+Add `"* * * * *"` to `triggers.crons` and redeploy. The Worker then checks Telegram's update queue from Cloudflare once per minute. Run `npm run webhook -- --polling` to remove the webhook while keeping existing updates. When switching back to webhooks, remove the per-minute trigger and register the webhook again. Keep `"0 */5 * * *"` for recurring quizzes.
+
 ### Replacing the previous Worker
 
 Keep the existing Telegram and Gemini secrets if they are valid. Add the webhook secret, set `QUIZ_CHAT_ID`, deploy and register the webhook again. Uploading the desired PDF is the quickest way to select it.

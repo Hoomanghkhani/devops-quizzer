@@ -4,6 +4,9 @@ import { AppError, errorDetails, readBody, secretMatches } from "./http.js";
 import { downloadPdf, pdfName, pollOptions, telegram } from "./telegram.js";
 
 const STATE_KEY = "quiz";
+const TELEGRAM_CURSOR_KEY = "telegram_cursor";
+const TELEGRAM_POLL_CRON = "* * * * *";
+const TELEGRAM_QUEUE_RETENTION_MS = 24 * 60 * 60 * 1000;
 const MAX_UPDATE_BYTES = 64 * 1024;
 const CHAT_ID_PATTERN = /^-?[1-9]\d{0,15}$/;
 
@@ -81,7 +84,12 @@ export default {
   },
 
   async scheduled(controller, env) {
-    await room(env).enqueueQuiz(controller.scheduledTime);
+    const quizRoom = room(env);
+    if (controller.cron === TELEGRAM_POLL_CRON) {
+      await quizRoom.collectTelegramUpdates();
+      return;
+    }
+    await quizRoom.enqueueQuiz(controller.scheduledTime);
   },
 };
 
@@ -95,17 +103,52 @@ const failureMessages = {
 
 export class QuizRoom extends DurableObject {
   running = false;
+  pollingTelegram = false;
 
   async acceptPdf(source) {
     const storage = this.ctx.storage;
     const state = await storage.get(STATE_KEY) ?? {};
     const last = state.lastUpload;
-    if (last?.chatId === source.chatId && last.messageId >= source.messageId) return;
+    if (last?.chatId === source.chatId && last.messageId >= source.messageId) return false;
 
     state.lastUpload = { chatId: source.chatId, messageId: source.messageId };
     state.pending = { id: crypto.randomUUID(), source, reason: "upload" };
     // Consecutive storage writes are committed together by the SQLite-backed object.
     await Promise.all([storage.put(STATE_KEY, state), storage.setAlarm(Date.now())]);
+    return true;
+  }
+
+  async collectTelegramUpdates() {
+    if (this.pollingTelegram) return { received: 0, queued: false };
+    this.pollingTelegram = true;
+    const storage = this.ctx.storage;
+    try {
+      const cursor = await storage.get(TELEGRAM_CURSOR_KEY);
+      // Telegram can choose a fresh update ID after a week without updates.
+      const offset = cursor && Date.now() - cursor.updatedAt < TELEGRAM_QUEUE_RETENTION_MS
+        ? cursor.offset : undefined;
+      const updates = await telegram(this.env, "getUpdates", {
+        offset,
+        allowed_updates: [this.env.PDF_UPLOAD_CHAT_ID ? "message" : "channel_post"],
+      });
+      if (!Array.isArray(updates)) throw new AppError("telegram_getUpdates");
+      let nextOffset = 0;
+      let latest;
+      for (const update of updates) {
+        if (!Number.isSafeInteger(update?.update_id) || update.update_id < 0) continue;
+        nextOffset = Math.max(nextOffset, update.update_id + 1);
+        const source = pdfUpload(update, this.env);
+        if (source && (!latest || source.messageId > latest.messageId)) latest = source;
+      }
+
+      // Persist the upload before acknowledging it in a later getUpdates call.
+      const queued = latest ? await this.acceptPdf(latest) : false;
+      if (nextOffset) await storage.put(TELEGRAM_CURSOR_KEY, { offset: nextOffset, updatedAt: Date.now() });
+      if (updates.length) console.info("Telegram updates polled", { received: updates.length, queued });
+      return { received: updates.length, queued };
+    } finally {
+      this.pollingTelegram = false;
+    }
   }
 
   async enqueueQuiz(scheduledTime) {

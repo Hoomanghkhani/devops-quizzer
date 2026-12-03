@@ -14,8 +14,8 @@ const modulesRoot = resolve("src");
 const modules = ["index.js", ...readdirSync(modulesRoot).filter((file) => file.endsWith(".js") && file !== "index.js")]
   .map((file) => ({ type: "ESModule", path: resolve(modulesRoot, file) }));
 
-function initialize(t, { bindings = {}, generate, legacy = false } = {}) {
-  const calls = { downloads: [], models: [], polls: [], warnings: [], deletes: 0 };
+function initialize(t, { bindings = {}, generate, legacy = false, telegramUpdates = [] } = {}) {
+  const calls = { downloads: [], models: [], polls: [], warnings: [], offsets: [], deletes: 0 };
   let uploadedPdf;
 
   const runtime = new Miniflare(convertV4MiniflareOptions({
@@ -37,6 +37,11 @@ function initialize(t, { bindings = {}, generate, legacy = false } = {}) {
     async outboundService(request) {
       const { origin: host, pathname } = new URL(request.url);
       if (host === "https://api.telegram.org") {
+        if (pathname.endsWith("/getUpdates")) {
+          const { offset } = await request.json();
+          calls.offsets.push(offset);
+          return Response.json({ ok: true, result: telegramUpdates.filter((update) => update.update_id >= (offset ?? 0)) });
+        }
         if (pathname.endsWith("/getFile")) {
           const { file_id: fileId } = await request.json();
           calls.downloads.push(fileId);
@@ -206,4 +211,22 @@ test("migrates the last matching legacy PDF on a scheduled run", async (t) => {
   await waitFor(() => calls.polls.length === 1);
   assert.deepEqual(calls.downloads, ["latest"]);
   assert.equal(calls.polls[0].description, "منبع: legacy-source.pdf");
+});
+
+test("polling acknowledges queued updates and makes only the latest authorized PDF active", async (t) => {
+  const telegramUpdates = [
+    { update_id: 65, channel_post: { message_id: 11, chat: { id: chatId }, document: { file_id: "old", file_name: "old.pdf" } } },
+    { update_id: 66, channel_post: { message_id: 12, chat: { id: chatId }, document: { file_id: "fresh", file_name: "fresh.pdf" } } },
+    { update_id: 67, channel_post: { message_id: 13, chat: { id: 42 }, document: { file_id: "foreign", file_name: "foreign.pdf" } } },
+  ];
+  const { runtime, calls } = initialize(t, { telegramUpdates });
+  const cron = encodeURIComponent("* * * * *");
+  const url = `${origin}/cdn-cgi/local/scheduled?cron=${cron}`;
+
+  assert.equal((await runtime.dispatchFetch(url)).status, 200);
+  await waitFor(() => calls.polls.length === 1);
+  assert.equal((await runtime.dispatchFetch(url)).status, 200);
+  assert.deepEqual(calls.offsets, [undefined, 68]);
+  assert.deepEqual(calls.downloads, ["fresh"]);
+  assert.equal(calls.polls[0].description, "منبع: fresh.pdf");
 });
