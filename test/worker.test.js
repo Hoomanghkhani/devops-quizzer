@@ -12,7 +12,17 @@ const webhookSecret = "test-webhook-secret";
 const adminToken = "test-admin-secret";
 const modulesRoot = resolve("src");
 const bundle = buildSync({
-  entryPoints: [resolve(modulesRoot, "index.js")],
+  stdin: {
+    contents: `
+      import worker, { QuizRoom as AppQuizRoom } from './index.js';
+      export default worker;
+      export class QuizRoom extends AppQuizRoom {
+        seedLegacyState(state) { return this.ctx.storage.put('quiz', state); }
+      }
+    `,
+    resolveDir: modulesRoot,
+    sourcefile: "test-worker.js",
+  },
   bundle: true,
   format: "esm",
   conditions: ["workerd"],
@@ -65,7 +75,7 @@ export default class extends WorkerEntrypoint {
   }
 };`;
 
-function initialize(t, { bindings = {}, generate, legacy = false, telegramUpdates = [], workersAi = false } = {}) {
+function initialize(t, { bindings = {}, generate, legacy = false, telegramUpdates = [], workersAi = false, beforeDownload } = {}) {
   const calls = { downloads: [], models: [], polls: [], warnings: [], offsets: [], deletes: 0 };
   let uploadedPdf;
 
@@ -95,6 +105,7 @@ function initialize(t, { bindings = {}, generate, legacy = false, telegramUpdate
         if (pathname.endsWith("/getFile")) {
           const { file_id: fileId } = await request.json();
           calls.downloads.push(fileId);
+          await beforeDownload?.(fileId);
           return Response.json({ ok: true, result: { file_path: `documents/${fileId}.pdf` } });
         }
         if (pathname.includes("/documents/")) {
@@ -153,11 +164,11 @@ function initialize(t, { bindings = {}, generate, legacy = false, telegramUpdate
 }
 
 function upload(runtime, file, messageId, options = {}) {
-  const { secret = webhookSecret, sourceId = chatId, size = 1234, privateChat = false } = options;
+  const { secret = webhookSecret, sourceId = chatId, size = 1234, privateChat = false, uniqueId = file } = options;
   const post = {
     message_id: messageId,
     chat: { id: sourceId, type: privateChat ? "private" : "channel" },
-    document: { file_id: file, file_name: `${file}.pdf`, file_size: size },
+    document: { file_id: file, file_unique_id: uniqueId, file_name: `${file}.pdf`, file_size: size },
   };
   return runtime.dispatchFetch(`${origin}/telegram/webhook`, {
     method: "POST",
@@ -168,6 +179,14 @@ function upload(runtime, file, messageId, options = {}) {
 
 async function manual(runtime, token = adminToken) {
   return runtime.dispatchFetch(`${origin}/test`, { method: "POST", headers: { authorization: `Bearer ${token}` } });
+}
+
+async function quizRoom(runtime) {
+  return (await runtime.getDurableObjectNamespace("QUIZ_ROOM")).getByName(String(chatId));
+}
+
+function scheduled(runtime, cron) {
+  return runtime.dispatchFetch(`${origin}/cdn-cgi/local/scheduled?cron=${encodeURIComponent(cron)}`);
 }
 
 async function waitFor(predicate) {
@@ -189,53 +208,66 @@ test("webhook and manual job require auth and ignore other chats", async (t) => 
   assert.deepEqual(calls.downloads, []);
 });
 
-test("replaces the PDF, handles Gemini quota fallback, and preserves the shuffled answer", async (t) => {
+test("keeps distinct PDFs, updates duplicate file references, and publishes one quiz per scheduled hour", async (t) => {
   const { runtime, calls } = initialize(t, {
     generate(payload) {
       if (payload.model === "gemini-4-hydrogen") return Response.json({}, { status: 429 });
     },
   });
-  assert.equal((await upload(runtime, "linux", 10)).status, 200);
-  await waitFor(() => calls.polls.length === 1);
   assert.equal((await upload(runtime, "geometry", 11)).status, 200);
-  await waitFor(() => calls.polls.length === 2);
   await upload(runtime, "linux", 10);
-  await upload(runtime, "geometry", 11);
-  assert.equal((await manual(runtime)).status, 202);
-  await waitFor(() => calls.polls.length === 3);
+  await upload(runtime, "geometry-new-ref", 12, { uniqueId: "geometry" });
+  const room = await quizRoom(runtime);
+  assert.equal(await room.catalogSize(), 2);
+  assert.deepEqual(calls.downloads, []);
 
-  assert.deepEqual(calls.downloads, ["linux", "geometry", "geometry"]);
+  const hour = Date.UTC(2026, 11, 4, 0, 30);
+  assert.equal(await room.enqueueQuiz(hour), "queued");
+  await waitFor(() => calls.polls.length === 1);
+  assert.equal(await room.enqueueQuiz(hour), "already_queued");
+  assert.equal(await room.enqueueQuiz(hour + 60 * 60 * 1000), "queued");
+  await waitFor(() => calls.polls.length === 2);
+
+  assert.equal(calls.downloads.length, 2);
+  assert.ok(calls.downloads.every((file) => ["linux", "geometry-new-ref"].includes(file)));
   assert.deepEqual(calls.models.slice(0, 2), ["gemini-4-hydrogen", "gemini-3.8-flash"]);
   const quiz = calls.polls.at(-1);
   assert.equal(quiz.chat_id, String(chatId));
   assert.equal(quiz.type, "quiz");
-  assert.equal(quiz.question, "Question from geometry?");
+  assert.equal(quiz.question, `Question from ${calls.downloads.at(-1)}?`);
   assert.equal(quiz.options.length, 4);
   assert.equal(quiz.correct_option_ids.length, 1);
   assert.equal(quiz.options[quiz.correct_option_ids[0]].text, "Second");
-  assert.equal(calls.polls[0].description, "منبع: linux.pdf");
-  assert.equal(quiz.description, "منبع: geometry.pdf");
+  assert.equal(quiz.description, `منبع: ${calls.downloads.at(-1)}.pdf`);
   assert.equal(quiz.explanation, "Evidence in the source\nصفحه 12 • Examples, paragraph 2");
-  assert.equal(calls.deletes, 3);
+  assert.equal(calls.deletes, 2);
 });
 
-test("rejects corrupted and oversized replacements and keeps a usable PDF", async (t) => {
-  const { runtime, calls } = initialize(t, { bindings: { PDF_UPLOAD_CHAT_ID: "123" } });
+test("tries another catalog PDF when the selected one is corrupt", async (t) => {
+  const release = Promise.withResolvers();
+  const { runtime, calls } = initialize(t, {
+    bindings: { PDF_UPLOAD_CHAT_ID: "123" },
+    async beforeDownload(file) {
+      if (file === "broken") await release.promise;
+    },
+  });
   const privateChat = { privateChat: true, sourceId: 123 };
-  await upload(runtime, "source", 1, privateChat);
+  try {
+    await upload(runtime, "broken", 1, privateChat);
+    assert.equal((await manual(runtime)).status, 202);
+    await waitFor(() => calls.downloads.length === 1);
+    await upload(runtime, "source", 2, privateChat);
+    await upload(runtime, "oversized", 3, { ...privateChat, size: 21 * 1024 * 1024 });
+  } finally {
+    release.resolve();
+  }
   await waitFor(() => calls.polls.length === 1);
-  await upload(runtime, "broken", 2, privateChat);
-  await waitFor(() => calls.warnings.length === 1);
-  await upload(runtime, "oversized", 3, { ...privateChat, size: 21 * 1024 * 1024 });
-  await waitFor(() => calls.warnings.length === 2);
-  assert.equal((await manual(runtime)).status, 202);
-  await waitFor(() => calls.polls.length === 2);
-  assert.deepEqual(calls.downloads, ["source", "broken", "source"]);
-  assert.ok(calls.warnings.every(({ chat_id: id }) => id === "123"));
-  assert.ok(calls.polls.every(({ chat_id: id }) => id === String(chatId)));
+  assert.deepEqual(calls.downloads, ["broken", "source"]);
+  assert.equal(calls.polls[0].chat_id, String(chatId));
+  assert.deepEqual(calls.warnings, []);
 });
 
-test("does not publish an in-flight PDF superseded by a new upload", async (t) => {
+test("adds new uploads to the library without interrupting an hourly quiz", async (t) => {
   const release = Promise.withResolvers();
   const { runtime, calls } = initialize(t, {
     async generate(_payload, pdf) {
@@ -244,68 +276,84 @@ test("does not publish an in-flight PDF superseded by a new upload", async (t) =
   });
   try {
     await upload(runtime, "older", 1);
+    assert.equal((await manual(runtime)).status, 202);
     await waitFor(() => calls.models.length === 1);
     await upload(runtime, "newer", 2);
+    assert.equal(await (await quizRoom(runtime)).catalogSize(), 2);
   } finally {
     release.resolve();
   }
   await waitFor(() => calls.polls.length === 1);
-  assert.deepEqual(calls.downloads, ["older", "newer"]);
-  assert.equal(calls.polls[0].question, "Question from newer?");
+  assert.deepEqual(calls.downloads, ["older"]);
+  assert.equal(calls.polls[0].question, "Question from older?");
 });
 
-test("migrates the last matching legacy PDF on a scheduled run", async (t) => {
+test("migrates the previous active PDF, pending upload, and matching legacy library", async (t) => {
   const { runtime, calls } = initialize(t, { legacy: true });
   const store = await runtime.getKVNamespace("PDF_STORE");
   await store.put("pdf_pool", JSON.stringify([
-    { file_id: "old", chat_id: chatId },
+    { file_id: "old", file_name: "old.pdf", chat_id: chatId },
     { file_id: "latest", file_name: "legacy-source.pdf", chat_id: chatId },
     { file_id: "foreign", chat_id: 42 },
   ]));
-  const scheduledUrl = `${origin}/cdn-cgi/local/scheduled?cron=0%20*%2F5%20*%20*%20*`;
-  assert.equal((await runtime.dispatchFetch(scheduledUrl)).status, 200);
+  const room = await quizRoom(runtime);
+  await room.seedLegacyState({
+    active: { fileId: "active", fileName: "active.pdf" },
+    recentQuestions: ["Previous question"],
+    pending: { id: "old-job", reason: "upload", source: { fileId: "pending", fileName: "pending.pdf" } },
+  });
+  assert.equal(await room.catalogSize(), 4);
+  assert.deepEqual(calls.downloads, []);
+  assert.equal((await scheduled(runtime, "30 * * * *")).status, 200);
   await waitFor(() => calls.polls.length === 1);
-  assert.deepEqual(calls.downloads, ["latest"]);
-  assert.equal(calls.polls[0].description, "منبع: legacy-source.pdf");
+  assert.equal(await room.catalogSize(), 4);
+  assert.ok(["old", "latest", "active", "pending"].includes(calls.downloads[0]));
+  assert.ok(["منبع: old.pdf", "منبع: legacy-source.pdf", "منبع: active.pdf", "منبع: pending.pdf"].includes(calls.polls[0].description));
 });
 
-test("polling acknowledges queued updates and makes only the latest authorized PDF active", async (t) => {
+test("polling stores all three authorized PDFs and waits for the hourly trigger", async (t) => {
   const telegramUpdates = [
-    { update_id: 65, channel_post: { message_id: 11, chat: { id: chatId }, document: { file_id: "old", file_name: "old.pdf" } } },
-    { update_id: 66, channel_post: { message_id: 12, chat: { id: chatId }, document: { file_id: "fresh", file_name: "fresh.pdf" } } },
-    { update_id: 67, channel_post: { message_id: 13, chat: { id: 42 }, document: { file_id: "foreign", file_name: "foreign.pdf" } } },
+    { update_id: 65, message: { message_id: 11, chat: { id: chatId, type: "supergroup" }, document: { file_id: "one", file_name: "one.pdf" } } },
+    { update_id: 66, message: { message_id: 12, chat: { id: chatId, type: "supergroup" }, document: { file_id: "two", file_name: "two.pdf" } } },
+    { update_id: 67, message: { message_id: 13, chat: { id: 42, type: "supergroup" }, document: { file_id: "foreign", file_name: "foreign.pdf" } } },
+    { update_id: 68, message: { message_id: 14, chat: { id: chatId, type: "supergroup" }, document: { file_id: "three", file_name: "three.pdf" } } },
   ];
   const { runtime, calls } = initialize(t, { telegramUpdates });
-  const cron = encodeURIComponent("* * * * *");
-  const url = `${origin}/cdn-cgi/local/scheduled?cron=${cron}`;
-
-  assert.equal((await runtime.dispatchFetch(url)).status, 200);
+  assert.equal((await scheduled(runtime, "* * * * *")).status, 200);
+  assert.equal((await scheduled(runtime, "* * * * *")).status, 200);
+  assert.deepEqual(calls.offsets, [undefined, 69]);
+  assert.deepEqual(calls.downloads, []);
+  assert.equal(await (await quizRoom(runtime)).catalogSize(), 3);
+  assert.equal((await scheduled(runtime, "30 * * * *")).status, 200);
   await waitFor(() => calls.polls.length === 1);
-  assert.equal((await runtime.dispatchFetch(url)).status, 200);
-  assert.deepEqual(calls.offsets, [undefined, 68]);
-  assert.deepEqual(calls.downloads, ["fresh"]);
-  assert.equal(calls.polls[0].description, "منبع: fresh.pdf");
+  assert.equal(calls.downloads.length, 1);
+  assert.ok(["one", "two", "three"].includes(calls.downloads[0]));
+  assert.equal(calls.polls[0].description, `منبع: ${calls.downloads[0]}.pdf`);
 });
 
-test("keeps a PDF queued after a Gemini outage and accepts a newer replacement", async (t) => {
+test("keeps the hourly quiz queued after a Gemini outage while storing later uploads", async (t) => {
   const { runtime, calls } = initialize(t, {
     generate(_payload, pdf) {
       if (pdf === "waiting") return Response.json({}, { status: 503 });
     },
   });
   await upload(runtime, "waiting", 1);
+  assert.equal((await manual(runtime)).status, 202);
   await waitFor(() => calls.deletes === 1);
   assert.deepEqual(await (await manual(runtime)).json(), { status: "busy" });
   assert.deepEqual(calls.warnings, []);
 
   await upload(runtime, "replacement", 2);
-  await waitFor(() => calls.polls.length === 1);
-  assert.deepEqual(calls.downloads, ["waiting", "replacement"]);
+  assert.equal(await (await quizRoom(runtime)).catalogSize(), 2);
+  assert.equal((await manual(runtime)).status, 409);
+  assert.deepEqual(calls.downloads, ["waiting"]);
+  assert.deepEqual(calls.polls, []);
 });
 
 test("falls back to Workers AI and cites the physical PDF page after Gemini fails", async (t) => {
   const { runtime, calls } = initialize(t, { workersAi: true, generate: () => Response.json({}, { status: 503 }) });
   await upload(runtime, "text-fixture", 1);
+  assert.equal((await manual(runtime)).status, 202);
   await waitFor(() => calls.polls.length === 1);
   assert.equal(calls.models.length, 3);
   assert.equal(calls.polls[0].description, "منبع: text-fixture.pdf");
@@ -317,6 +365,7 @@ test("falls back to Workers AI and cites the physical PDF page after Gemini fail
 test("uses Workers AI OCR for an image-only PDF while retaining its page index", async (t) => {
   const { runtime, calls } = initialize(t, { workersAi: true, bindings: { GEMINI_API_KEY: "" } });
   await upload(runtime, "scan-fixture", 1);
+  assert.equal((await manual(runtime)).status, 202);
   await waitFor(() => calls.polls.length === 1);
   assert.deepEqual(calls.models, []);
   assert.match(calls.polls[0].explanation, /صفحه 2 • A semaphore limits/);

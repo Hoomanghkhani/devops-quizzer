@@ -67,7 +67,7 @@ export function pollOptions(quiz, language, fileName) {
   }
   const english = language === "en";
   const sourceLabel = english ? "Source" : "منبع";
-  const source = fileName ?? (english ? "Active PDF" : "PDF فعال");
+  const source = fileName ?? (english ? "Selected PDF" : "PDF انتخاب‌شده");
   const pageLabel = english ? "Page" : "صفحه";
   return {
     type: "quiz",

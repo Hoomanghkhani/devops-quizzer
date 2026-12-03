@@ -6,7 +6,7 @@
   "keep_vars": true,
   "preview_urls": false,
   "ai": { "binding": "AI" },
-  "triggers": { "crons": ["0 */5 * * *"] },
+  "triggers": { "crons": ["0 * * * *"] },
   "durable_objects": {
     "bindings": [{ "name": "QUIZ_ROOM", "class_name": "QuizRoom" }]
   },

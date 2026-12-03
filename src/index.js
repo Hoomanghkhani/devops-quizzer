@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { makeCloudflareQuiz } from "./cloudflare-ai.js";
 import { makeQuiz as makeGeminiQuiz } from "./gemini.js";
 import { AppError, errorDetails, readBody, secretMatches } from "./http.js";
+import { PdfLibrary } from "./pdf-library.js";
 import { downloadPdf, pdfName, pollOptions, telegram } from "./telegram.js";
 
 const STATE_KEY = "quiz";
@@ -12,6 +13,9 @@ const QUIZ_RETRY_DELAYS_MS = [30_000, 120_000];
 const RETRYABLE_STAGES = new Set([
   "gemini_upload", "gemini_file_status", "gemini_file_not_ready", "gemini_generate",
   "cloudflare_ai_generate", "cloudflare_ai_ocr", "cloudflare_ai_invalid_output", "cloudflare_ai_invalid_citation",
+]);
+const UNUSABLE_SOURCE_CODES = new Set([
+  "pdf_too_large", "invalid_pdf", "unusable_pdf", "cloudflare_pdf_unreadable", "telegram_file_unavailable",
 ]);
 const MAX_UPDATE_BYTES = 64 * 1024;
 const CHAT_ID_PATTERN = /^-?[1-9]\d{0,15}$/;
@@ -38,9 +42,10 @@ async function makeQuiz(env, pdf, recentQuestions) {
 }
 
 function pdfUpload(update, env) {
-  const post = env.PDF_UPLOAD_CHAT_ID ? update?.message : update?.channel_post;
+  const post = env.PDF_UPLOAD_CHAT_ID ? update?.message : update?.channel_post ?? update?.message;
   const requiredChat = env.PDF_UPLOAD_CHAT_ID || env.QUIZ_CHAT_ID;
   if ((env.PDF_UPLOAD_CHAT_ID && post?.chat?.type !== "private") ||
+      (!env.PDF_UPLOAD_CHAT_ID && !["channel", "group", "supergroup"].includes(post?.chat?.type)) ||
       String(post?.chat?.id) !== String(requiredChat) ||
       !Number.isSafeInteger(post?.message_id) || post.message_id < 1) return null;
 
@@ -49,8 +54,10 @@ function pdfUpload(update, env) {
       (doc.mime_type !== "application/pdf" && !/\.pdf$/i.test(doc.file_name ?? ""))) return null;
   return {
     fileId: doc.file_id,
+    fileUniqueId: typeof doc.file_unique_id === "string" && doc.file_unique_id.length > 0 && doc.file_unique_id.length <= 1024
+      ? doc.file_unique_id : undefined,
     fileName: pdfName(doc.file_name),
-    fileSize: Number(doc.file_size) || 0,
+    fileSize: Number.isSafeInteger(doc.file_size) && doc.file_size > 0 ? doc.file_size : 0,
     chatId: String(post.chat.id),
     messageId: post.message_id,
   };
@@ -80,7 +87,7 @@ export default {
         }
         const quizRoom = room(env);
         const source = pdfUpload(update, env);
-        if (source) await quizRoom.acceptPdf(source);
+        if (source) await quizRoom.storeUploads([source]);
         return json({ status: "ok" });
       }
 
@@ -124,21 +131,28 @@ export class QuizRoom extends DurableObject {
   running = false;
   pollingTelegram = false;
 
-  async acceptPdf(source) {
-    const storage = this.ctx.storage;
-    const state = await storage.get(STATE_KEY) ?? {};
-    const last = state.lastUpload;
-    if (last?.chatId === source.chatId && last.messageId >= source.messageId) return false;
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.library = new PdfLibrary(ctx.storage.sql);
+  }
 
-    state.lastUpload = { chatId: source.chatId, messageId: source.messageId };
-    state.pending = { id: crypto.randomUUID(), source, reason: "upload" };
-    // Consecutive storage writes are committed together by the SQLite-backed object.
-    await Promise.all([storage.put(STATE_KEY, state), storage.setAlarm(Date.now())]);
-    return true;
+  async storeUploads(sources) {
+    if (!sources.length) return 0;
+    await this.#migrateLibrary();
+    return this.ctx.storage.transactionSync(() => {
+      let added = 0;
+      for (const source of sources) if (this.library.save(source)) added++;
+      return added;
+    });
+  }
+
+  async catalogSize() {
+    await this.#migrateLibrary();
+    return this.library.count();
   }
 
   async collectTelegramUpdates() {
-    if (this.pollingTelegram) return { received: 0, queued: false };
+    if (this.pollingTelegram) return { received: 0, added: 0 };
     this.pollingTelegram = true;
     const storage = this.ctx.storage;
     try {
@@ -148,23 +162,23 @@ export class QuizRoom extends DurableObject {
         ? cursor.offset : undefined;
       const updates = await telegram(this.env, "getUpdates", {
         offset,
-        allowed_updates: [this.env.PDF_UPLOAD_CHAT_ID ? "message" : "channel_post"],
+        allowed_updates: this.env.PDF_UPLOAD_CHAT_ID ? ["message"] : ["channel_post", "message"],
       });
       if (!Array.isArray(updates)) throw new AppError("telegram_getUpdates");
       let nextOffset = 0;
-      let latest;
+      const sources = [];
       for (const update of updates) {
         if (!Number.isSafeInteger(update?.update_id) || update.update_id < 0) continue;
         nextOffset = Math.max(nextOffset, update.update_id + 1);
         const source = pdfUpload(update, this.env);
-        if (source && (!latest || source.messageId > latest.messageId)) latest = source;
+        if (source) sources.push(source);
       }
 
-      // Persist the upload before acknowledging it in a later getUpdates call.
-      const queued = latest ? await this.acceptPdf(latest) : false;
+      // Persist every upload before acknowledging the batch in a later getUpdates call.
+      const added = await this.storeUploads(sources);
       if (nextOffset) await storage.put(TELEGRAM_CURSOR_KEY, { offset: nextOffset, updatedAt: Date.now() });
-      if (updates.length) console.info("Telegram updates polled", { received: updates.length, queued });
-      return { received: updates.length, queued };
+      if (updates.length) console.info("Telegram updates polled", { received: updates.length, added });
+      return { received: updates.length, added };
     } finally {
       this.pollingTelegram = false;
     }
@@ -172,55 +186,69 @@ export class QuizRoom extends DurableObject {
 
   async enqueueQuiz(scheduledTime) {
     const storage = this.ctx.storage;
-    let state = await storage.get(STATE_KEY) ?? {};
-    let legacySource;
-    if (!state.active && !state.pending && !this.running && this.env.PDF_STORE) {
-      legacySource = await this.#legacySource();
-      state = await storage.get(STATE_KEY) ?? {};
-    }
+    await this.#migrateLibrary();
+    const state = storage.kv.get(STATE_KEY) ?? {};
     if (scheduledTime && scheduledTime <= (state.lastCronTime ?? 0)) return "already_queued";
     if (state.pending || this.running) return "busy";
-    const source = state.active ?? legacySource;
+    const source = this.library.pick();
     if (!source) return "no_pdf";
 
     const reason = scheduledTime ? "scheduled" : "manual";
     if (scheduledTime) state.lastCronTime = scheduledTime;
-    state.pending = { id: crypto.randomUUID(), source, reason };
+    state.pending = { id: crypto.randomUUID(), source, reason, skipped: [] };
     await Promise.all([storage.put(STATE_KEY, state), storage.setAlarm(Date.now())]);
     return "queued";
   }
 
-  async #legacySource() {
-    const pool = await this.env.PDF_STORE.get("pdf_pool", "json");
-    if (!Array.isArray(pool)) return undefined;
-    const latest = pool.findLast((file) =>
-      typeof file?.file_id === "string" && file.file_id && String(file.chat_id) === String(this.env.QUIZ_CHAT_ID),
-    );
-    return latest && { fileId: latest.file_id, fileName: pdfName(latest.file_name) };
+  async #migrateLibrary() {
+    const storage = this.ctx.storage;
+    if (storage.kv.get(STATE_KEY)?.libraryMigrated) return;
+    let archive;
+    let archiveRead = true;
+    try {
+      archive = await this.env.PDF_STORE?.get("pdf_pool", "json");
+    } catch (error) {
+      archiveRead = false;
+      console.warn("Legacy PDF library read failed", errorDetails(error));
+    }
+
+    storage.transactionSync(() => {
+      const state = storage.kv.get(STATE_KEY) ?? {};
+      if (state.libraryMigrated) return;
+      if (Array.isArray(archive)) {
+        for (const file of archive) {
+          if (typeof file?.file_id === "string" && file.file_id && String(file.chat_id) === String(this.env.QUIZ_CHAT_ID)) {
+            this.library.save({ fileId: file.file_id, fileName: pdfName(file.file_name) });
+          }
+        }
+      }
+      if (state.active?.fileId) this.library.save(state.active, state.recentQuestions ?? []);
+      if (state.pending?.source?.fileId && !state.pending.source.id) {
+        this.library.save(state.pending.source);
+        delete state.pending;
+      }
+      state.libraryMigrated = archiveRead;
+      storage.kv.put(STATE_KEY, state);
+    });
   }
 
   async alarm() {
     if (this.running) return;
     this.running = true;
-    const storage = this.ctx.storage;
-    let job;
     try {
-      const state = await storage.get(STATE_KEY);
-      job = state?.pending;
-      if (job) await this.#runQuiz(job, state);
+      await this.#migrateLibrary();
+      let job = this.ctx.storage.kv.get(STATE_KEY)?.pending;
+      while (job) job = await this.#runQuiz(job);
     } finally {
       this.running = false;
-      const current = (await storage.get(STATE_KEY))?.pending;
-      if (job && current && current.id !== job.id) await storage.setAlarm(Date.now());
     }
   }
 
-  async #runQuiz(job, state) {
+  async #runQuiz(job) {
     let result;
     try {
       const pdf = await downloadPdf(this.env, job.source);
-      const recent = state.active?.fileId === job.source.fileId ? state.recentQuestions : [];
-      result = await makeQuiz(this.env, pdf, recent);
+      result = await makeQuiz(this.env, pdf, job.source.recentQuestions);
     } catch (error) {
       const { code, status } = errorDetails(error);
       const retryDelay = QUIZ_RETRY_DELAYS_MS[job.retryCount ?? 0];
@@ -234,13 +262,16 @@ export class QuizRoom extends DurableObject {
         console.warn("Quiz retry scheduled", { reason: job.reason, code, status, retryCount });
         return;
       }
-      if (await this.#finishJob(job)) await this.#reportFailure(job, error);
+      if (UNUSABLE_SOURCE_CODES.has(code)) {
+        const nextJob = this.#tryAnotherPdf(job, code);
+        if (nextJob) return nextJob;
+      }
+      if (this.#finishJob(job)) await this.#reportFailure(job, error);
       return;
     }
 
     // Claim publication in storage before calling Telegram, which has no idempotency key.
-    // A replacement upload can cancel this result until that claim is committed.
-    if (!(await this.#finishJob(job, result.quiz.question))) return;
+    if (!this.#finishJob(job, result.quiz.question)) return;
     const chatId = this.env.QUIZ_CHAT_ID;
     try {
       await telegram(this.env, "sendPoll", {
@@ -253,18 +284,29 @@ export class QuizRoom extends DurableObject {
     }
   }
 
-  async #finishJob(job, question) {
+  #tryAnotherPdf(job, code) {
     const storage = this.ctx.storage;
-    const state = await storage.get(STATE_KEY);
-    if (state?.pending?.id !== job.id) return false;
-    delete state.pending;
-    if (question) {
-      const recent = state.active?.fileId === job.source.fileId ? state.recentQuestions ?? [] : [];
-      state.active = { fileId: job.source.fileId, fileName: job.source.fileName };
-      state.recentQuestions = [question, ...recent.filter((item) => item !== question)].slice(0, 6);
-    }
-    await storage.put(STATE_KEY, state);
-    return true;
+    const state = storage.kv.get(STATE_KEY);
+    if (state?.pending?.id !== job.id) return undefined;
+    const skipped = [...job.skipped, job.source.id];
+    const source = this.library.pick(skipped);
+    if (!source) return undefined;
+    state.pending = { id: job.id, source, reason: job.reason, skipped };
+    storage.kv.put(STATE_KEY, state);
+    console.warn("Trying another PDF", { reason: job.reason, code });
+    return state.pending;
+  }
+
+  #finishJob(job, question) {
+    const storage = this.ctx.storage;
+    return storage.transactionSync(() => {
+      const state = storage.kv.get(STATE_KEY);
+      if (state?.pending?.id !== job.id) return false;
+      delete state.pending;
+      if (question) this.library.remember(job.source, question);
+      storage.kv.put(STATE_KEY, state);
+      return true;
+    });
   }
 
   async #reportFailure(job, error) {
@@ -277,7 +319,7 @@ export class QuizRoom extends DurableObject {
     ];
     try {
       await telegram(this.env, "sendMessage", {
-        chat_id: job.source.chatId ?? this.env.PDF_UPLOAD_CHAT_ID ?? this.env.QUIZ_CHAT_ID,
+        chat_id: this.env.PDF_UPLOAD_CHAT_ID ?? this.env.QUIZ_CHAT_ID,
         text: localized[this.env.QUIZ_LANGUAGE === "en" ? 1 : 0],
       });
     } catch (notificationError) {

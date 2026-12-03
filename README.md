@@ -2,13 +2,13 @@
 
 Turn a PDF into a native Telegram quiz with four answers and one correct choice. Gemini reads the PDF when available, with Cloudflare Workers AI as a fallback. The poll description names the source PDF. The answer explanation identifies the physical PDF page and a supporting heading, label, or passage. Telegram shows the explanation after an incorrect answer or when the reader taps the light-bulb icon. Questions are in Persian by default.
 
-Uploading a readable PDF generates the first quiz and makes that PDF the source for future quizzes. Temporary failures from the configured AI providers keep the upload queued for up to two retries. An unreadable or oversized upload leaves the previous source available. If a replacement arrives while a PDF is processing, only a result that has already reached the publishing step can still appear. The configured Cron Trigger runs at `00:00`, `05:00`, `10:00`, `15:00`, and `20:00` UTC. Remove the trigger from `wrangler.jsonc` to use upload-only mode.
+Uploading a PDF adds it to the quiz library. Each scheduled run chooses a random PDF from that library and publishes one question. When the selected PDF is unreadable or too large, the Worker tries another source for that run. Temporary AI failures can be retried up to twice. The example Cron Trigger runs hourly on the hour in UTC. Use `30 * * * *` for the top of each hour in Tehran.
 
 ## Deploy
 
-1. Install Node.js 24 and run `npm ci`. Create a [Telegram bot](https://core.telegram.org/bots/tutorial) and add it to your channel as an administrator with permission to post messages. Get a [Gemini API key](https://aistudio.google.com/apikey) if you want to use Gemini as the primary model. The Workers AI binding in `wrangler.jsonc` works with your Cloudflare account.
+1. Install Node.js 24 and run `npm ci`. Create a [Telegram bot](https://core.telegram.org/bots/tutorial) and add it to your channel or group as an administrator with permission to post messages. Get a [Gemini API key](https://aistudio.google.com/apikey) if you want to use Gemini as the primary model. The Workers AI binding in `wrangler.jsonc` works with your Cloudflare account.
 2. Set `name` in `wrangler.jsonc` to your Worker name. `devops-bot` matches the original Worker; use a different name for a separate installation. Run `npx wrangler login` and `npm run deploy` to provision the Worker and its SQLite-backed Durable Object.
-3. Generate a webhook secret with `openssl rand -hex 32`. Save each value below as a Worker secret. Use the channel's numeric ID, including its `-100` prefix. With an existing installation, it is the `chat_id` in a `pdf_pool` entry. With a fresh bot, send a channel post before registering a webhook, then read `channel_post.chat.id` via [getUpdates](https://core.telegram.org/bots/api#getupdates).
+3. Generate a webhook secret with `openssl rand -hex 32`. Save each value below as a Worker secret. Use the numeric ID of the channel or group. With an existing installation, it is the `chat_id` in a `pdf_pool` entry. With a fresh bot, send a message before registering a webhook, then read `channel_post.chat.id` or `message.chat.id` via [getUpdates](https://core.telegram.org/bots/api#getupdates).
 
    ```sh
    npx wrangler secret put TELEGRAM_BOT_TOKEN
@@ -23,7 +23,7 @@ Uploading a readable PDF generates the first quiz and makes that PDF the source 
    npm run webhook -- https://devops-bot.YOUR-SUBDOMAIN.workers.dev
    ```
 
-5. Post a small, readable PDF as a document. Watch for a four-option quiz in the channel, vote, and check its answer and page reference. Post a PDF on another subject to check that the source switches. `npx wrangler tail` shows model selection, success, and sanitized failure codes.
+5. Post several small, readable PDFs as documents. Wait for the hourly run or use the authenticated manual test below. Vote in the resulting four-option quiz and check the PDF name, answer, and page reference. `npx wrangler tail` shows model selection, success, and sanitized failure codes.
 
 ### Optional settings
 
@@ -31,13 +31,13 @@ Set these in Worker variables or secrets. Run `npx wrangler secret put NAME` to 
 
 | Name | Behavior |
 | --- | --- |
-| `PDF_UPLOAD_CHAT_ID` | Accept documents only in this numeric private chat ID. The owner must start the bot first. Quizzes still go to `QUIZ_CHAT_ID`. With this variable unset, the source is the quiz channel. |
+| `PDF_UPLOAD_CHAT_ID` | Accept documents only in this numeric private chat ID. The owner must start the bot first. Quizzes still go to `QUIZ_CHAT_ID`. With this variable unset, the source is the quiz chat. |
 | `QUIZ_LANGUAGE` | `en` for English. The default is `fa` for Persian. |
 | `GEMINI_MODELS` | Up to four comma-separated model IDs, tried in order. The default is `gemini-4-hydrogen,gemini-3.8-flash,gemini-3.6-flash`. For more demanding material, put `gemini-4-carbon` first if it is available to your project. Access, quotas, and pricing depend on the Gemini project. [Google model catalog](https://aistudio.google.com/docs/models) |
 | `CLOUDFLARE_AI_MODEL` | Workers AI text model used when Gemini fails or its key is absent. Defaults to `@cf/openai/gpt-oss-20b`. Use a model with structured output support. [Workers AI model catalog](https://developers.cloudflare.com/workers-ai/models/) |
 | `QUIZ_ADMIN_TOKEN` | An optional separate secret for `POST /test`. Generate a different value with `openssl rand -hex 32`. |
 
-An authenticated manual test uses the active PDF and publishes a real poll. `202` means queued. `409` means an existing job is busy or there is no PDF. Put `QUIZ_ADMIN_TOKEN` in your local shell environment and use the worker origin as `WORKER_ORIGIN`.
+An authenticated manual test picks a PDF from the same library and publishes a real poll. `202` means queued. `409` means an existing job is busy or there is no PDF. Put `QUIZ_ADMIN_TOKEN` in your local shell environment and use the worker origin as `WORKER_ORIGIN`.
 
 ```sh
 printf 'Authorization: Bearer %s\n' "$QUIZ_ADMIN_TOKEN" |
@@ -46,13 +46,13 @@ printf 'Authorization: Bearer %s\n' "$QUIZ_ADMIN_TOKEN" |
 
 ### Polling when Telegram cannot reach the webhook
 
-Add `"* * * * *"` to `triggers.crons` and redeploy. The Worker then checks Telegram's update queue from Cloudflare once per minute. Run `npm run webhook -- --polling` to remove the webhook while keeping existing updates. When switching back to webhooks, remove the per-minute trigger and register the webhook again. Keep `"0 */5 * * *"` for recurring quizzes.
+Add `"* * * * *"` to `triggers.crons` and redeploy. The Worker then checks Telegram's update queue from Cloudflare once per minute and saves all authorized PDFs in each batch. Run `npm run webhook -- --polling` to remove the webhook while keeping existing updates. When switching back to webhooks, remove the per-minute trigger and register the webhook again. Keep the hourly trigger for recurring quizzes.
 
 ### Replacing the previous Worker
 
-Keep the existing Telegram and Gemini secrets if they are valid. Add the webhook secret, set `QUIZ_CHAT_ID`, deploy and register the webhook again. Uploading the desired PDF is the quickest way to select it.
+Keep the existing Telegram and Gemini secrets if they are valid. Set `QUIZ_CHAT_ID` and deploy. For webhook installations, configure a webhook secret and register the webhook again if needed. The previous active PDF and any pending PDF are added to the library during the upgrade.
 
-To keep a legacy source before uploading a new one, add the existing KV namespace as an optional root-level Wrangler binding. Copy the real namespace ID from your Worker settings and keep it in your deployment configuration. On the first scheduled or manual request without an active PDF, the Worker selects the last `pdf_pool` entry that matches your quiz chat. The legacy namespace is read-only in this application.
+To import the original PDF pool, add the existing KV namespace as an optional root-level Wrangler binding. Copy the real namespace ID from your Worker settings and keep it in your deployment configuration. On the first library operation, the Worker imports every `pdf_pool` entry belonging to the configured quiz chat. The legacy namespace is read-only in this application.
 
 ```jsonc
 "kv_namespaces": [{ "binding": "PDF_STORE", "id": "YOUR_EXISTING_NAMESPACE_ID" }]
@@ -78,4 +78,4 @@ The tests emulate the Worker and Durable Object locally and mock Telegram and Ge
 
 ## راه‌اندازی سریع
 
-در Cloudflare نام Worker را در `wrangler.jsonc` تنظیم کنید و چهار Secret اصلی را طبق مراحل بالا بگذارید. سپس webhook را با آدرس عمومی Worker ثبت کنید و یک PDF متنی یا اسکن خوانا در کانال بفرستید. ربات باید ادمین کانال و مجاز به ارسال پیام باشد. یک PDF متفاوت بفرستید تا جایگزینی منبع را هم بررسی کنید. اگر می‌خواهید PDF را خصوصی به ربات بدهید و آزمون در کانال منتشر شود، `PDF_UPLOAD_CHAT_ID` را با شناسه عددی چت خصوصی تنظیم کنید.
+در Cloudflare نام Worker را در `wrangler.jsonc` تنظیم کنید و Secretها را طبق مراحل بالا بگذارید. سپس webhook را ثبت کنید یا polling را راه بیندازید. چند PDF متنی یا اسکن خوانا در کانال بفرستید. ربات باید ادمین کانال و مجاز به ارسال پیام باشد. PDFها به فهرست اضافه می‌شوند و برای هر آزمون ساعتی یکی تصادفی انتخاب می‌شود. برای شروع آزمون سرِ ساعت تهران، Cron را روی `30 * * * *` بگذارید. اگر می‌خواهید PDF را خصوصی به ربات بدهید و آزمون در کانال منتشر شود، `PDF_UPLOAD_CHAT_ID` را با شناسه عددی چت خصوصی تنظیم کنید.
