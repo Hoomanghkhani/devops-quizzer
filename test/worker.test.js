@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
+import { buildSync } from "esbuild";
 import { Miniflare, Response, convertV4MiniflareOptions } from "miniflare";
 
 const origin = "https://quiz.example";
@@ -11,19 +11,69 @@ const chatId = -1001234567890;
 const webhookSecret = "test-webhook-secret";
 const adminToken = "test-admin-secret";
 const modulesRoot = resolve("src");
-const modules = ["index.js", ...readdirSync(modulesRoot).filter((file) => file.endsWith(".js") && file !== "index.js")]
-  .map((file) => ({ type: "ESModule", path: resolve(modulesRoot, file) }));
+const bundle = buildSync({
+  entryPoints: [resolve(modulesRoot, "index.js")],
+  bundle: true,
+  format: "esm",
+  conditions: ["workerd"],
+  external: ["cloudflare:workers"],
+  write: false,
+}).outputFiles[0].text;
 
-function initialize(t, { bindings = {}, generate, legacy = false, telegramUpdates = [] } = {}) {
+const sourceExcerpt = "A semaphore limits how many workers hold permits at the same time.";
+
+function pdfStream(content, metadata = "") {
+  return `<< /Length ${content.length} ${metadata} >>\nstream\n${content}\nendstream`;
+}
+
+function pdfFixture(scanned) {
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 4 0 R >>",
+    pdfStream(""),
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << ${scanned ? "/XObject << /Scan 7 0 R >>" : "/Font << /F1 7 0 R >>"} >> /Contents 6 0 R >>`,
+    pdfStream(scanned ? "q 500 0 0 500 40 220 cm /Scan Do Q" : `BT /F1 14 Tf 40 745 Td (${sourceExcerpt}) Tj ET`),
+    scanned ? pdfStream(`${"aa".repeat(320 * 40)}>`, "/Type /XObject /Subtype /Image /Width 320 /Height 320 /BitsPerComponent 1 /ColorSpace /DeviceGray /Filter /ASCIIHexDecode")
+      : "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+  ];
+  let pdf = "%PDF-1.4\n";
+  const offsets = objects.map((object, index) => {
+    const offset = pdf.length;
+    pdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
+    return String(offset).padStart(10, "0") + " 00000 n \n";
+  });
+  return `${pdf}xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.join("")}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${pdf.length}\n%%EOF\n`;
+}
+
+const aiMock = `
+import { WorkerEntrypoint } from 'cloudflare:workers';
+export default class extends WorkerEntrypoint {
+  async run(model, payload) {
+    const source = ${JSON.stringify(sourceExcerpt)};
+    if (model === '@cf/moondream/moondream3.1-9B-A2B') {
+      if (!payload.image.startsWith('data:image/png;base64,iVBOR')) throw new Error('Expected PNG for OCR');
+      const events = [source.slice(0, 25), source.slice(25)].map(answer => 'data: ' + JSON.stringify({ chunk:{answer} }) + '\\n\\n').join('');
+      return new Response(events).body;
+    }
+    const prompt = payload.messages.at(-1).content;
+    if (model !== '@cf/openai/gpt-oss-20b' || !prompt.includes('\"number\":2') || !prompt.includes(source)) {
+      throw new Error('Expected numbered source on physical page 2');
+    }
+    const quiz = { question:'What is a semaphore used for?', options:['Limit access','Rename a process','Copy memory','Log errors'], correctAnswer:'Limit access', explanation:'It limits the number of workers holding permits. ' + 'Workers can acquire a permit before processing. '.repeat(3), sourcePage:2, sourceSection:source };
+    return { choices:[{ message:{ content:JSON.stringify(quiz) } }] };
+  }
+};`;
+
+function initialize(t, { bindings = {}, generate, legacy = false, telegramUpdates = [], workersAi = false } = {}) {
   const calls = { downloads: [], models: [], polls: [], warnings: [], offsets: [], deletes: 0 };
   let uploadedPdf;
 
-  const runtime = new Miniflare(convertV4MiniflareOptions({
+  const worker = {
+    name: "quizzer-test",
     modulesRoot,
-    modules,
+    modules: [{ type: "ESModule", path: resolve(modulesRoot, "index.js"), contents: bundle }],
     compatibilityDate: "2026-11-18",
-    cf: false,
-    unsafeTriggerHandlers: true,
     durableObjects: { QUIZ_ROOM: { className: "QuizRoom", useSQLite: true } },
     kvNamespaces: legacy ? ["PDF_STORE"] : [],
     bindings: {
@@ -49,6 +99,7 @@ function initialize(t, { bindings = {}, generate, legacy = false, telegramUpdate
         }
         if (pathname.includes("/documents/")) {
           const id = pathname.split("/").at(-1).replace(/\.pdf$/, "");
+          if (id === "text-fixture" || id === "scan-fixture") return new Response(pdfFixture(id === "scan-fixture"));
           return new Response(id === "broken" ? "not a PDF" : `%PDF-1.6\n${id}`);
         }
         if (pathname.endsWith("/sendPoll")) {
@@ -91,7 +142,12 @@ function initialize(t, { bindings = {}, generate, legacy = false, telegramUpdate
       }
       throw new Error(`Unexpected outbound call: ${request.method} ${host}`);
     },
-  }));
+  };
+  const workers = workersAi ? [
+    { ...worker, serviceBindings: { AI: "test-ai" } },
+    { name: "test-ai", compatibilityDate: "2026-11-18", modules: true, script: aiMock },
+  ] : [worker];
+  const runtime = new Miniflare(convertV4MiniflareOptions({ cf: false, unsafeTriggerHandlers: true, workers }));
   t.after(() => runtime.dispose());
   return { runtime, calls };
 }
@@ -245,4 +301,23 @@ test("keeps a PDF queued after a Gemini outage and accepts a newer replacement",
   await upload(runtime, "replacement", 2);
   await waitFor(() => calls.polls.length === 1);
   assert.deepEqual(calls.downloads, ["waiting", "replacement"]);
+});
+
+test("falls back to Workers AI and cites the physical PDF page after Gemini fails", async (t) => {
+  const { runtime, calls } = initialize(t, { workersAi: true, generate: () => Response.json({}, { status: 503 }) });
+  await upload(runtime, "text-fixture", 1);
+  await waitFor(() => calls.polls.length === 1);
+  assert.equal(calls.models.length, 3);
+  assert.equal(calls.polls[0].description, "منبع: text-fixture.pdf");
+  assert.match(calls.polls[0].explanation, /صفحه 2 • A semaphore limits/);
+  assert.equal(calls.polls[0].options[calls.polls[0].correct_option_ids[0]].text, "Limit access");
+  assert.ok(calls.polls[0].explanation.length <= 200);
+});
+
+test("uses Workers AI OCR for an image-only PDF while retaining its page index", async (t) => {
+  const { runtime, calls } = initialize(t, { workersAi: true, bindings: { GEMINI_API_KEY: "" } });
+  await upload(runtime, "scan-fixture", 1);
+  await waitFor(() => calls.polls.length === 1);
+  assert.deepEqual(calls.models, []);
+  assert.match(calls.polls[0].explanation, /صفحه 2 • A semaphore limits/);
 });

@@ -6,3 +6,4 @@ QUIZ_CHAT_ID=
 # PDF_UPLOAD_CHAT_ID=
 # QUIZ_LANGUAGE=fa
 # GEMINI_MODELS=gemini-4-hydrogen,gemini-3.8-flash,gemini-3.6-flash
+# CLOUDFLARE_AI_MODEL=@cf/openai/gpt-oss-20b

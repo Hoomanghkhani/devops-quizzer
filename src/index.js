@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
-import { makeQuiz } from "./gemini.js";
+import { makeCloudflareQuiz } from "./cloudflare-ai.js";
+import { makeQuiz as makeGeminiQuiz } from "./gemini.js";
 import { AppError, errorDetails, readBody, secretMatches } from "./http.js";
 import { downloadPdf, pdfName, pollOptions, telegram } from "./telegram.js";
 
@@ -7,18 +8,33 @@ const STATE_KEY = "quiz";
 const TELEGRAM_CURSOR_KEY = "telegram_cursor";
 const TELEGRAM_POLL_CRON = "* * * * *";
 const TELEGRAM_QUEUE_RETENTION_MS = 24 * 60 * 60 * 1000;
-const GEMINI_RETRY_DELAYS_MS = [30_000, 120_000];
-const RETRYABLE_GEMINI_STAGES = new Set(["gemini_upload", "gemini_file_status", "gemini_file_not_ready", "gemini_generate"]);
+const QUIZ_RETRY_DELAYS_MS = [30_000, 120_000];
+const RETRYABLE_STAGES = new Set([
+  "gemini_upload", "gemini_file_status", "gemini_file_not_ready", "gemini_generate",
+  "cloudflare_ai_generate", "cloudflare_ai_ocr", "cloudflare_ai_invalid_output", "cloudflare_ai_invalid_citation",
+]);
 const MAX_UPDATE_BYTES = 64 * 1024;
 const CHAT_ID_PATTERN = /^-?[1-9]\d{0,15}$/;
 
 function room(env) {
   if (!CHAT_ID_PATTERN.test(env.QUIZ_CHAT_ID) ||
       (env.PDF_UPLOAD_CHAT_ID && !/^[1-9]\d{0,15}$/.test(env.PDF_UPLOAD_CHAT_ID)) ||
-      !env.TELEGRAM_BOT_TOKEN || !env.GEMINI_API_KEY) {
+      !env.TELEGRAM_BOT_TOKEN || (!env.GEMINI_API_KEY && !env.AI)) {
     throw new AppError("service_not_configured");
   }
   return env.QUIZ_ROOM.getByName(String(env.QUIZ_CHAT_ID));
+}
+
+async function makeQuiz(env, pdf, recentQuestions) {
+  if (env.GEMINI_API_KEY) {
+    try {
+      return await makeGeminiQuiz(env, pdf, recentQuestions);
+    } catch (error) {
+      if (!env.AI) throw error;
+      console.warn("Using Workers AI fallback", errorDetails(error));
+    }
+  }
+  return makeCloudflareQuiz(env, pdf, recentQuestions);
 }
 
 function pdfUpload(update, env) {
@@ -99,6 +115,7 @@ const failureMessages = {
   pdf_too_large: ["سقف دانلود تلگرام ۲۰ مگابایت است. لطفاً PDF را کوچک‌تر کنید.", "Telegram can download up to 20 MB. Please send a smaller PDF."],
   invalid_pdf: ["این فایل PDF معتبر نیست. لطفاً نسخه سالم را بفرستید.", "This file does not look like a PDF. Please send a valid copy."],
   unusable_pdf: ["سند برای ساخت سؤال قابل‌خواندن نیست یا محتوای کافی ندارد. نسخه بدون رمز و خوانا را بفرستید.", "The PDF is unreadable or has insufficient content. Please send a readable, unlocked copy."],
+  cloudflare_pdf_unreadable: ["متن کافی از این سند استخراج نشد. لطفاً PDF خوانا یا نسخه‌ای با لایهٔ متن قابل جست‌وجو بفرستید.", "The PDF yielded too little readable text. Please send a readable PDF or one with a searchable text layer."],
   telegram_file_unavailable: ["تلگرام نتوانست فایل را تحویل دهد. لطفاً PDF را دوباره بفرستید.", "Telegram could not return the file. Please upload the PDF again."],
   telegram_sendPoll: ["ارسال آزمون به تلگرام تأیید نشد. دسترسی ربات و پیام‌های کانال را بررسی کنید.", "Telegram did not confirm delivery. Check the bot's permissions and channel messages."],
 };
@@ -206,8 +223,8 @@ export class QuizRoom extends DurableObject {
       result = await makeQuiz(this.env, pdf, recent);
     } catch (error) {
       const { code, status } = errorDetails(error);
-      const retryDelay = GEMINI_RETRY_DELAYS_MS[job.retryCount ?? 0];
-      if (retryDelay && RETRYABLE_GEMINI_STAGES.has(code) && (status === 0 || status === 429 || status >= 500)) {
+      const retryDelay = QUIZ_RETRY_DELAYS_MS[job.retryCount ?? 0];
+      if (retryDelay && RETRYABLE_STAGES.has(code) && (status === 0 || status === 429 || status >= 500)) {
         const storage = this.ctx.storage;
         const latest = await storage.get(STATE_KEY);
         if (latest?.pending?.id !== job.id) return;
