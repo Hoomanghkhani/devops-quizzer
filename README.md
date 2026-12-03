@@ -1,6 +1,6 @@
 # DevOps Quizzer
 
-Turn a PDF into a native Telegram quiz with four answers and one correct choice. The Cloudflare Worker sends the PDF to Gemini for visual and text understanding, generates one question from the document, and publishes it with an explanation and a PDF page reference. Questions are in Persian by default.
+Turn a PDF into a native Telegram quiz with four answers and one correct choice. The poll description names the source PDF. The answer explanation identifies the physical PDF page and the supporting section, table, figure, or paragraph. Telegram shows the explanation after an incorrect answer or when the reader taps the light-bulb icon. Questions are in Persian by default.
 
 Uploading a readable PDF generates the first quiz and makes that PDF the source for future quizzes. An unreadable or oversized upload leaves the previous source available. If a replacement arrives while Gemini is processing a PDF, only a result that has already reached the publishing step can still appear. The configured Cron Trigger runs at `00:00`, `05:00`, `10:00`, `15:00`, and `20:00` UTC. Remove the trigger from `wrangler.jsonc` to use upload-only mode.
 
@@ -56,7 +56,7 @@ To keep a legacy source before uploading a new one, add the existing KV namespac
 ## Limits and privacy
 
 - The hosted Telegram Bot API can download PDFs up to 20 MB. Gemini supports PDFs up to 1,000 pages. Text and readable scans are supported. Unlock encrypted PDFs before uploading, and split oversized documents. [Telegram file limits](https://core.telegram.org/bots/api#getfile) · [Gemini document processing](https://aistudio.google.com/docs/document-processing)
-- The Worker persists Telegram file references and a short question history. It sends PDFs to Google through the Files API, sets `store: false` on Gemini interactions, and attempts to delete temporary files after processing. Google expires Files API uploads after 48 hours. Review Google's data terms for your billing tier before uploading sensitive documents. [Gemini Files API](https://aistudio.google.com/docs/files) · [Gemini API terms](https://ai.google.dev/gemini-api/terms)
+- The Worker persists Telegram file references, original PDF file names when provided, and a short question history. It sends PDFs to Google through the Files API, sets `store: false` on Gemini interactions, and attempts to delete temporary files after processing. Google expires Files API uploads after 48 hours. Review Google's data terms for your billing tier before uploading sensitive documents. [Gemini Files API](https://aistudio.google.com/docs/files) · [Gemini API terms](https://ai.google.dev/gemini-api/terms)
 - The webhook uses a shared secret and accepts PDFs from the configured source chat only. Keep credentials in Worker secrets or a gitignored `.dev.vars`. The public health endpoint returns only the service's liveness. `POST /test` requires a separate secret.
 
 ## Local checks

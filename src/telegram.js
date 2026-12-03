@@ -3,6 +3,12 @@ import { AppError, fetchProvider, readBody, responseJson } from "./http.js";
 export const MAX_PDF_BYTES = 20 * 1024 * 1024;
 const BOT_API = "https://api.telegram.org";
 
+export function pdfName(value) {
+  if (typeof value !== "string") return undefined;
+  const name = value.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu, "").trim();
+  return [...name].slice(0, 180).join("") || undefined;
+}
+
 export async function telegram(env, method, params) {
   if (!env.TELEGRAM_BOT_TOKEN) throw new AppError("telegram_not_configured");
   const code = `telegram_${method}`;
@@ -53,20 +59,24 @@ export async function downloadPdf(env, source) {
   return pdf;
 }
 
-export function pollOptions(quiz, language, random = Math.random) {
+export function pollOptions(quiz, language, fileName) {
   const order = [0, 1, 2, 3];
   for (let index = order.length - 1; index > 0; index--) {
-    const swap = Math.floor(random() * (index + 1));
+    const swap = Math.floor(Math.random() * (index + 1));
     [order[index], order[swap]] = [order[swap], order[index]];
   }
-  const pageLabel = language === "en" ? "p." : "ص.";
+  const english = language === "en";
+  const sourceLabel = english ? "Source" : "منبع";
+  const source = fileName ?? (english ? "Active PDF" : "PDF فعال");
+  const pageLabel = english ? "Page" : "صفحه";
   return {
     type: "quiz",
     is_anonymous: true,
     allows_multiple_answers: false,
     question: quiz.question,
+    description: `${sourceLabel}: ${source}`,
     options: order.map((index) => ({ text: quiz.options[index] })),
     correct_option_ids: [order.indexOf(quiz.correctOption)],
-    explanation: `${quiz.explanation} (${pageLabel} ${quiz.sourcePage})`,
+    explanation: `${quiz.explanation}\n${pageLabel} ${quiz.sourcePage} • ${quiz.sourceSection}`,
   };
 }

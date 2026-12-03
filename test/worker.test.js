@@ -79,7 +79,7 @@ function initialize(t, { bindings = {}, generate, legacy = false } = {}) {
           const quiz = {
             status: "ok", question: `Question from ${uploadedPdf}?`,
             options: ["First", "Second", "Third", "Fourth"], correctOption: 1,
-            explanation: "Evidence in the source", sourcePage: 12,
+            explanation: "Evidence in the source", sourcePage: 12, sourceSection: "Examples, paragraph 2",
           };
           return Response.json({ status: "completed", steps: [{ type: "model_output", content: [{ type: "text", text: JSON.stringify(quiz) }] }] });
         }
@@ -152,7 +152,9 @@ test("replaces the PDF, handles Gemini quota fallback, and preserves the shuffle
   assert.equal(quiz.options.length, 4);
   assert.equal(quiz.correct_option_ids.length, 1);
   assert.equal(quiz.options[quiz.correct_option_ids[0]].text, "Second");
-  assert.equal(quiz.explanation, "Evidence in the source (ص. 12)");
+  assert.equal(calls.polls[0].description, "منبع: linux.pdf");
+  assert.equal(quiz.description, "منبع: geometry.pdf");
+  assert.equal(quiz.explanation, "Evidence in the source\nصفحه 12 • Examples, paragraph 2");
   assert.equal(calls.deletes, 3);
 });
 
@@ -196,11 +198,12 @@ test("migrates the last matching legacy PDF on a scheduled run", async (t) => {
   const store = await runtime.getKVNamespace("PDF_STORE");
   await store.put("pdf_pool", JSON.stringify([
     { file_id: "old", chat_id: chatId },
-    { file_id: "latest", chat_id: chatId },
+    { file_id: "latest", file_name: "legacy-source.pdf", chat_id: chatId },
     { file_id: "foreign", chat_id: 42 },
   ]));
   const scheduledUrl = `${origin}/cdn-cgi/local/scheduled?cron=0%20*%2F5%20*%20*%20*`;
   assert.equal((await runtime.dispatchFetch(scheduledUrl)).status, 200);
   await waitFor(() => calls.polls.length === 1);
   assert.deepEqual(calls.downloads, ["latest"]);
+  assert.equal(calls.polls[0].description, "منبع: legacy-source.pdf");
 });

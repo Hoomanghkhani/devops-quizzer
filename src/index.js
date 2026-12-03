@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { makeQuiz } from "./gemini.js";
 import { AppError, errorDetails, readBody, secretMatches } from "./http.js";
-import { downloadPdf, pollOptions, telegram } from "./telegram.js";
+import { downloadPdf, pdfName, pollOptions, telegram } from "./telegram.js";
 
 const STATE_KEY = "quiz";
 const MAX_UPDATE_BYTES = 64 * 1024;
@@ -28,6 +28,7 @@ function pdfUpload(update, env) {
       (doc.mime_type !== "application/pdf" && !/\.pdf$/i.test(doc.file_name ?? ""))) return null;
   return {
     fileId: doc.file_id,
+    fileName: pdfName(doc.file_name),
     fileSize: Number(doc.file_size) || 0,
     chatId: String(post.chat.id),
     messageId: post.message_id,
@@ -133,7 +134,7 @@ export class QuizRoom extends DurableObject {
     const latest = pool.findLast((file) =>
       typeof file?.file_id === "string" && file.file_id && String(file.chat_id) === String(this.env.QUIZ_CHAT_ID),
     );
-    return latest && { fileId: latest.file_id };
+    return latest && { fileId: latest.file_id, fileName: pdfName(latest.file_name) };
   }
 
   async alarm() {
@@ -168,7 +169,10 @@ export class QuizRoom extends DurableObject {
     if (!(await this.#finishJob(job, result.quiz.question))) return;
     const chatId = this.env.QUIZ_CHAT_ID;
     try {
-      await telegram(this.env, "sendPoll", { chat_id: chatId, ...pollOptions(result.quiz, this.env.QUIZ_LANGUAGE ?? "fa") });
+      await telegram(this.env, "sendPoll", {
+        chat_id: chatId,
+        ...pollOptions(result.quiz, this.env.QUIZ_LANGUAGE, job.source.fileName),
+      });
       console.info("Quiz published", { reason: job.reason, model: result.model });
     } catch (error) {
       await this.#reportFailure(job, error);
@@ -182,7 +186,7 @@ export class QuizRoom extends DurableObject {
     delete state.pending;
     if (question) {
       const recent = state.active?.fileId === job.source.fileId ? state.recentQuestions ?? [] : [];
-      state.active = { fileId: job.source.fileId };
+      state.active = { fileId: job.source.fileId, fileName: job.source.fileName };
       state.recentQuestions = [question, ...recent.filter((item) => item !== question)].slice(0, 6);
     }
     await storage.put(STATE_KEY, state);
