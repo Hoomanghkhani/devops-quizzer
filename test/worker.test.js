@@ -123,7 +123,7 @@ function initialize(t, { bindings = {}, generate, sendPoll, sendMessage, legacy 
     kvNamespaces: legacy ? ["PDF_STORE"] : [],
     bindings: {
       QUIZ_CHAT_ID: String(chatId),
-      TELEGRAM_BOT_TOKEN: "123:test-bot-token",
+      TELEGRAM_BOT_TOKEN: "9999:test-bot-token",
       TELEGRAM_WEBHOOK_SECRET: webhookSecret,
       QUIZ_ADMIN_TOKEN: adminToken,
       GEMINI_API_KEY: "test-gemini-key",
@@ -490,6 +490,23 @@ test("upload receipts and catalog controls work only once per authorized Telegra
   await waitFor(() => calls.polls.length === 1);
   assert.deepEqual(calls.downloads, ["new-ref"]);
   assert.equal(calls.messages.filter((message) => message.reply_parameters?.message_id === 8).length, 1);
+});
+
+test("start shows each private sender their own ID and a bot ID cannot get admin access", async (t) => {
+  const { runtime, calls } = initialize(t, {
+    bindings: { TELEGRAM_BOT_TOKEN: "8608424477:bot-token", QUIZ_ADMIN_CHAT_ID: "8608424477", PDF_UPLOAD_CHAT_ID: "123" },
+  });
+  await command(runtime, "/start", 1, 42);
+  await command(runtime, "/pdfs", 2, 42);
+  await command(runtime, "/pdfs", 1, 8608424477);
+  await command(runtime, "/start", 1);
+  await waitFor(() => calls.messages.length === 2);
+  const outsider = calls.messages.find((message) => message.chat_id === "42");
+  assert.match(outsider.text, /42/);
+  assert.doesNotMatch(outsider.text, /\/pdfs/);
+  const admin = calls.messages.find((message) => message.chat_id === "123");
+  assert.match(admin.text, /123/);
+  assert.match(admin.text, /\/pdfs.*\/quiz_status/);
 });
 
 test("upgrades the previous SQLite library and keeps catalog IDs, history, and manual disables when merging", async (t) => {

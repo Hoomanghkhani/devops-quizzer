@@ -4,7 +4,7 @@ import { makeQuiz as makeGeminiQuiz } from "./gemini.js";
 import { AppError, errorDetails, readBody, secretMatches } from "./http.js";
 import { PdfLibrary } from "./pdf-library.js";
 import { openPdf } from "./pdf-source.js";
-import { adminChat, adminCommand, runAdminCommand, uploadReceipt } from "./telegram-admin.js";
+import { adminChat, privateCommand, runPrivateCommand, uploadReceipt } from "./telegram-admin.js";
 import { downloadPdf, pdfName, pollOptions, telegram } from "./telegram.js";
 
 const STATE_KEY = "quiz";
@@ -160,7 +160,7 @@ export class QuizRoom extends DurableObject {
   }
 
   async handleTelegramUpdates(updates) {
-    const actions = updates.map((update) => ({ source: pdfUpload(update, this.env), command: adminCommand(update, this.env) }))
+    const actions = updates.map((update) => ({ source: pdfUpload(update, this.env), command: privateCommand(update, this.env) }))
       .filter(({ source, command }) => source || command);
     if (!actions.length) return 0;
     await this.#migrateLibrary();
@@ -179,7 +179,7 @@ export class QuizRoom extends DurableObject {
         } else {
           const key = `${command.chatId}:${command.messageId}`;
           if (state.recentAdminMessages?.includes(key)) continue;
-          const text = runAdminCommand(command, this.library, state, english);
+          const text = runPrivateCommand(command, this.library, state, english);
           state.recentAdminMessages = [...(state.recentAdminMessages ?? []), key].slice(-128);
           storage.kv.put(STATE_KEY, state);
           messages.push([command.chatId, text, command.messageId]);

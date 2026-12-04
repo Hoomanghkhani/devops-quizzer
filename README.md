@@ -47,6 +47,8 @@ printf 'Authorization: Bearer %s\n' "$QUIZ_ADMIN_TOKEN" |
 
 ### Manage the library in Telegram
 
+Send `/start` to the bot in a private chat to see your numeric Telegram ID. Use that number for `QUIZ_ADMIN_CHAT_ID`.
+
 Send these commands in the configured private admin chat.
 
 | Command | Behavior |

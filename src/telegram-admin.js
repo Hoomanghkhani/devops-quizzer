@@ -3,16 +3,20 @@ const PDF_ID = /^[1-9]\d{0,14}$/u;
 const PAGE_SIZE = 8;
 
 export function adminChat(env) {
-  return env.QUIZ_ADMIN_CHAT_ID || env.PDF_UPLOAD_CHAT_ID;
+  return [env.QUIZ_ADMIN_CHAT_ID, env.PDF_UPLOAD_CHAT_ID]
+    .find((id) => id && !env.TELEGRAM_BOT_TOKEN?.startsWith(`${id}:`));
 }
 
-export function adminCommand(update, env) {
-  const chat = adminChat(env);
+export function privateCommand(update, env) {
   const message = update?.message;
-  if (!chat || message?.chat?.type !== "private" || String(message.chat.id) !== String(chat) ||
+  if (message?.chat?.type !== "private" || !Number.isSafeInteger(message.chat.id) || message.chat.id < 1 ||
       !Number.isSafeInteger(message.message_id) || message.message_id < 1 || typeof message.text !== "string") return;
   const [name, ...args] = message.text.trim().split(/\s+/u);
-  if (COMMANDS.has(name)) return { name, args, chatId: String(message.chat.id), messageId: message.message_id };
+  const chatId = String(message.chat.id);
+  const isAdmin = chatId === String(adminChat(env));
+  if (name === "/start" || (isAdmin && COMMANDS.has(name))) {
+    return { name, args, chatId, messageId: message.message_id, isAdmin };
+  }
 }
 
 export function uploadReceipt(source, saved, english) {
@@ -66,8 +70,14 @@ function quizStatus(state, english) {
   return lines.join("\n");
 }
 
-export function runAdminCommand(command, library, state, english) {
-  const { name, args } = command;
+export function runPrivateCommand(command, library, state, english) {
+  const { name, args, chatId, isAdmin } = command;
+  if (name === "/start") {
+    const text = english ? `Your Telegram ID is ${chatId}.` : `شناسهٔ عددی حساب تلگرام شما ${chatId} است.`;
+    if (!isAdmin) return text;
+    return english ? `${text}\nUse /pdfs for the library and /quiz_status for the latest run.` :
+      `${text}\nبا /pdfs کتابخانه و با /quiz_status وضعیت آخرین آزمون را ببینید.`;
+  }
   const [id] = args;
   if (name === "/quiz_status" && !args.length) return quizStatus(state, english);
   if (name === "/pdfs" && (!args.length || (args.length === 1 && PDF_ID.test(id)))) {
