@@ -10,14 +10,14 @@ export function pdfName(value) {
   return [...name].slice(0, 180).join("") || undefined;
 }
 
-export async function telegram(env, method, params) {
+export async function telegram(env, method, params, timeout) {
   if (!env.TELEGRAM_BOT_TOKEN) throw new AppError("telegram_not_configured");
   const code = `telegram_${method}`;
   const response = await fetchProvider(`${BOT_API}/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(params),
-  }, code);
+  }, code, timeout);
   const data = await responseJson(response, code);
   if (!data.ok) throw new AppError(code, data.error_code);
   return data.result;

@@ -4,12 +4,17 @@ import { makeQuiz as makeGeminiQuiz } from "./gemini.js";
 import { AppError, errorDetails, readBody, secretMatches } from "./http.js";
 import { PdfLibrary } from "./pdf-library.js";
 import { openPdf } from "./pdf-source.js";
-import { adminChat, privateCommand, runPrivateCommand, uploadReceipt } from "./telegram-admin.js";
+import { adminChat, adminCommands, privateCommand, runPrivateCommand, uploadReceipt } from "./telegram-admin.js";
 import { downloadPdf, pdfName, pollOptions, telegram } from "./telegram.js";
 
 const STATE_KEY = "quiz";
 const TELEGRAM_CURSOR_KEY = "telegram_cursor";
+const TELEGRAM_POLL_WINDOW_KEY = "telegram_poll_window";
+const TELEGRAM_MENU_KEY = "telegram_menu";
 const TELEGRAM_POLL_CRON = "* * * * *";
+const TELEGRAM_POLL_WINDOW_MS = 55_000;
+const TELEGRAM_POLL_REQUEST_MS = 15_000;
+const MAX_TELEGRAM_POLLS_PER_WINDOW = 12;
 const TELEGRAM_QUEUE_RETENTION_MS = 24 * 60 * 60 * 1000;
 const QUIZ_RETRY_DELAYS_MS = [30_000, 120_000];
 const QUARANTINE_MS = 24 * 60 * 60 * 1000;
@@ -91,6 +96,25 @@ function recordOutcome(state, reason, status, details) {
     ? state.scheduledFailures : 0;
 }
 
+async function pollTelegram(env, quizRoom, scheduledTime) {
+  const deadline = scheduledTime + TELEGRAM_POLL_WINDOW_MS;
+  if (deadline - Date.now() < 3_000) return;
+  const claim = await quizRoom.claimTelegramPoll(scheduledTime);
+  if (!claim) return;
+
+  let { offset } = claim;
+  const allowedUpdates = env.PDF_UPLOAD_CHAT_ID ? ["message"] : ["channel_post", "message"];
+  // Keep the long wait in the stateless Worker. The Durable Object holds the cursor and catalog.
+  for (let poll = 0; poll < MAX_TELEGRAM_POLLS_PER_WINDOW; poll++) {
+    const requestTime = Math.min(TELEGRAM_POLL_REQUEST_MS, deadline - Date.now());
+    const timeout = Math.floor((requestTime - 2_000) / 1_000);
+    if (timeout < 1) break;
+    const updates = await telegram(env, "getUpdates", { offset, timeout, allowed_updates: allowedUpdates }, requestTime);
+    if (!Array.isArray(updates)) throw new AppError("telegram_getUpdates");
+    if (updates.length) offset = await quizRoom.storePolledTelegramUpdates(updates) ?? offset;
+  }
+}
+
 export default {
   async fetch(request, env) {
     const { pathname } = new URL(request.url);
@@ -133,7 +157,7 @@ export default {
   async scheduled(controller, env) {
     const quizRoom = room(env);
     if (controller.cron === TELEGRAM_POLL_CRON) {
-      await quizRoom.collectTelegramUpdates();
+      await Promise.all([quizRoom.syncTelegramCommands(), pollTelegram(env, quizRoom, controller.scheduledTime)]);
       return;
     }
     await quizRoom.enqueueQuiz(controller.scheduledTime);
@@ -151,7 +175,7 @@ const failureMessages = {
 
 export class QuizRoom extends DurableObject {
   running = false;
-  pollingTelegram = false;
+  syncingMenu = false;
   sendingAlert = false;
 
   constructor(ctx, env) {
@@ -189,6 +213,7 @@ export class QuizRoom extends DurableObject {
     });
     // The catalog and command changes are durable before attempting their Telegram replies.
     if (messages.length) this.ctx.waitUntil(this.#sendReplies(messages));
+    if (actions.some(({ command }) => command?.isAdmin)) this.ctx.waitUntil(this.syncTelegramCommands());
     return added;
   }
 
@@ -197,33 +222,51 @@ export class QuizRoom extends DurableObject {
     return this.library.count();
   }
 
-  async collectTelegramUpdates() {
-    if (this.pollingTelegram) return { received: 0, added: 0 };
-    this.pollingTelegram = true;
-    const storage = this.ctx.storage;
-    try {
-      const cursor = await storage.get(TELEGRAM_CURSOR_KEY);
-      // Telegram can choose a fresh update ID after a week without updates.
-      const offset = cursor && Date.now() - cursor.updatedAt < TELEGRAM_QUEUE_RETENTION_MS
-        ? cursor.offset : undefined;
-      const updates = await telegram(this.env, "getUpdates", {
-        offset,
-        allowed_updates: this.env.PDF_UPLOAD_CHAT_ID ? ["message"] : ["channel_post", "message"],
-      });
-      if (!Array.isArray(updates)) throw new AppError("telegram_getUpdates");
-      let nextOffset = 0;
-      const valid = updates.filter((update) => Number.isSafeInteger(update?.update_id) && update.update_id >= 0);
-      for (const update of valid) {
-        nextOffset = Math.max(nextOffset, update.update_id + 1);
-      }
+  claimTelegramPoll(scheduledTime) {
+    const { kv } = this.ctx.storage;
+    if (scheduledTime <= (kv.get(TELEGRAM_POLL_WINDOW_KEY) ?? 0)) return null;
+    kv.put(TELEGRAM_POLL_WINDOW_KEY, scheduledTime);
+    const cursor = kv.get(TELEGRAM_CURSOR_KEY);
+    // Telegram can choose a fresh update ID after a week without updates.
+    const offset = cursor && Date.now() - cursor.updatedAt < TELEGRAM_QUEUE_RETENTION_MS ? cursor.offset : undefined;
+    return { offset };
+  }
 
-      // Persist every upload before acknowledging the batch in a later getUpdates call.
-      const added = await this.handleTelegramUpdates(valid);
-      if (nextOffset) await storage.put(TELEGRAM_CURSOR_KEY, { offset: nextOffset, updatedAt: Date.now() });
-      if (updates.length) console.info("Telegram updates polled", { received: updates.length, added });
-      return { received: updates.length, added };
+  async storePolledTelegramUpdates(updates) {
+    const storage = this.ctx.storage;
+    const valid = updates.filter((update) => Number.isSafeInteger(update?.update_id) && update.update_id >= 0);
+    if (!valid.length) return;
+    const added = await this.handleTelegramUpdates(valid);
+    const now = Date.now();
+    const cursor = storage.kv.get(TELEGRAM_CURSOR_KEY);
+    const previousOffset = cursor && now - cursor.updatedAt < TELEGRAM_QUEUE_RETENTION_MS ? cursor.offset : 0;
+    const offset = Math.max(previousOffset, ...valid.map((update) => update.update_id + 1));
+    // Save the updates and cursor before a later request acknowledges this batch to Telegram.
+    storage.kv.put(TELEGRAM_CURSOR_KEY, { offset, updatedAt: now });
+    console.info("Telegram updates polled", { received: updates.length, added });
+    return offset;
+  }
+
+  async syncTelegramCommands() {
+    const chat = adminChat(this.env);
+    if (!chat || this.syncingMenu) return;
+    const { kv } = this.ctx.storage;
+    const commands = adminCommands(this.env.QUIZ_LANGUAGE === "en");
+    const scope = { type: "chat", chat_id: Number(chat) };
+    const botId = this.env.TELEGRAM_BOT_TOKEN.split(":", 1)[0];
+    const signature = JSON.stringify({ botId, scope, commands });
+    if (kv.get(TELEGRAM_MENU_KEY) === signature) return;
+    this.syncingMenu = true;
+    try {
+      if (await telegram(this.env, "setMyCommands", { scope, commands }) !== true) {
+        throw new AppError("telegram_setMyCommands");
+      }
+      kv.put(TELEGRAM_MENU_KEY, signature);
+      console.info("Telegram admin menu registered", { commands: commands.length });
+    } catch (error) {
+      console.warn("Telegram admin menu could not be registered", errorDetails(error));
     } finally {
-      this.pollingTelegram = false;
+      this.syncingMenu = false;
     }
   }
 

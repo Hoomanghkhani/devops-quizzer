@@ -49,7 +49,7 @@ printf 'Authorization: Bearer %s\n' "$QUIZ_ADMIN_TOKEN" |
 
 Send `/start` to the bot in a private chat to see your numeric Telegram ID. Use that number for `QUIZ_ADMIN_CHAT_ID`.
 
-Send these commands in the configured private admin chat.
+Type `/` in the configured private admin chat to open Telegram's command menu. For `/pdf_disable` and `/pdf_enable`, add the numeric ID shown by `/pdfs`.
 
 | Command | Behavior |
 | --- | --- |
@@ -62,7 +62,7 @@ The bot alerts the private admin on the third consecutive scheduled failure. If 
 
 ### Polling when Telegram cannot reach the webhook
 
-Add `"* * * * *"` to `triggers.crons` and redeploy. The Worker then checks Telegram's update queue from Cloudflare once per minute and saves all authorized PDFs in each batch. Run `npm run webhook -- --polling` to remove the webhook while keeping existing updates. When switching back to webhooks, remove the per-minute trigger and register the webhook again. Keep the hourly trigger for recurring quizzes.
+Add `"* * * * *"` to `triggers.crons` and redeploy. The trigger opens a long-polling window each minute. Telegram returns each batch as updates arrive, so the Worker can reply during the window. Run `npm run webhook -- --polling` to remove the webhook while keeping existing updates. When switching back to webhooks, remove the per-minute trigger and register the webhook again. Keep the hourly trigger for recurring quizzes.
 
 ### Replacing the previous Worker
 

@@ -111,7 +111,7 @@ function geminiResponse(quiz) {
 }
 
 function initialize(t, { bindings = {}, generate, sendPoll, sendMessage, legacy = false, telegramUpdates = [], workersAi = false, ocrExcerpt = sourceExcerpt, beforeDownload } = {}) {
-  const calls = { downloads: [], models: [], polls: [], messages: [], warnings: [], offsets: [], deletes: 0 };
+  const calls = { downloads: [], models: [], polls: [], messages: [], warnings: [], offsets: [], pollTimeouts: [], menus: [], deletes: 0 };
   let uploadedPdf;
 
   const worker = {
@@ -133,9 +133,14 @@ function initialize(t, { bindings = {}, generate, sendPoll, sendMessage, legacy 
       const { origin: host, pathname } = new URL(request.url);
       if (host === "https://api.telegram.org") {
         if (pathname.endsWith("/getUpdates")) {
-          const { offset } = await request.json();
+          const { offset, timeout } = await request.json();
           calls.offsets.push(offset);
+          calls.pollTimeouts.push(timeout);
           return Response.json({ ok: true, result: telegramUpdates.filter((update) => update.update_id >= (offset ?? 0)) });
+        }
+        if (pathname.endsWith("/setMyCommands")) {
+          calls.menus.push(await request.json());
+          return Response.json({ ok: true, result: true });
         }
         if (pathname.endsWith("/getFile")) {
           const { file_id: fileId } = await request.json();
@@ -233,8 +238,9 @@ async function quizRoom(runtime) {
   return (await runtime.getDurableObjectNamespace("QUIZ_ROOM")).getByName(String(chatId));
 }
 
-function scheduled(runtime, cron) {
-  return runtime.dispatchFetch(`${origin}/cdn-cgi/local/scheduled?cron=${encodeURIComponent(cron)}`);
+function scheduled(runtime, cron, time = Date.now()) {
+  const query = new URLSearchParams({ cron, time: String(time) });
+  return runtime.dispatchFetch(`${origin}/cdn-cgi/local/scheduled?${query}`);
 }
 
 async function waitFor(predicate) {
@@ -363,7 +369,7 @@ test("migrates the previous active PDF, pending upload, and matching legacy libr
   assert.ok(["منبع: old.pdf", "منبع: legacy-source.pdf", "منبع: active.pdf", "منبع: pending.pdf"].includes(calls.polls[0].description));
 });
 
-test("polling stores all three authorized PDFs and waits for the hourly trigger", async (t) => {
+test("long polling saves all authorized PDFs, advances the cursor, and claims each minute only once", async (t) => {
   const telegramUpdates = [
     { update_id: 65, message: { message_id: 11, chat: { id: chatId, type: "supergroup" }, document: { file_id: "one", file_name: "one.pdf" } } },
     { update_id: 66, message: { message_id: 12, chat: { id: chatId, type: "supergroup" }, document: { file_id: "two", file_name: "two.pdf" } } },
@@ -372,9 +378,18 @@ test("polling stores all three authorized PDFs and waits for the hourly trigger"
     { update_id: 69, message: { message_id: 15, chat: { id: 123, type: "private" }, text: "/pdf_disable 2" } },
   ];
   const { runtime, calls } = initialize(t, { telegramUpdates, bindings: { QUIZ_ADMIN_CHAT_ID: "123" } });
-  assert.equal((await scheduled(runtime, "* * * * *")).status, 200);
-  assert.equal((await scheduled(runtime, "* * * * *")).status, 200);
-  assert.deepEqual(calls.offsets, [undefined, 70]);
+  const window = Date.now();
+  assert.equal((await scheduled(runtime, "* * * * *", window)).status, 200);
+  assert.ok(calls.offsets.length > 1);
+  assert.equal(calls.offsets[0], undefined);
+  assert.ok(calls.offsets.slice(1).every((offset) => offset === 70));
+  assert.ok(calls.pollTimeouts.every((timeout) => timeout > 0 && timeout < 15));
+  const polls = calls.offsets.length;
+  assert.equal((await scheduled(runtime, "* * * * *", window)).status, 200);
+  assert.equal(calls.offsets.length, polls);
+  assert.equal(calls.menus.length, 1);
+  assert.deepEqual(calls.menus[0].scope, { type: "chat", chat_id: 123 });
+  assert.deepEqual(calls.menus[0].commands.map(({ command }) => command), ["start", "pdfs", "quiz_status", "pdf_disable", "pdf_enable"]);
   assert.deepEqual(calls.downloads, []);
   assert.equal(await (await quizRoom(runtime)).catalogSize(), 3);
   assert.equal((await scheduled(runtime, "30 * * * *")).status, 200);
@@ -478,9 +493,12 @@ test("upload receipts and catalog controls work only once per authorized Telegra
   await waitFor(() => calls.messages.length === 2);
   assert.match(calls.messages[1].text, /#1 source\.pdf.*فعال/);
   assert.equal(calls.messages[1].chat_id, "123");
+  await command(runtime, "/pdf_disable", 10);
+  await waitFor(() => calls.messages.length === 3);
+  assert.match(calls.messages[2].text, /\/pdf_disable 2/);
 
   await command(runtime, "/pdf_disable 1", 8);
-  await waitFor(() => calls.messages.length === 3);
+  await waitFor(() => calls.messages.length === 4);
   assert.deepEqual(await (await manual(runtime)).json(), { status: "no_pdf" });
   await upload(runtime, "new-ref", 2, { uniqueId: "source" });
   assert.deepEqual(await (await manual(runtime)).json(), { status: "no_pdf" });

@@ -1,10 +1,20 @@
-const COMMANDS = new Set(["/pdfs", "/pdf_disable", "/pdf_enable", "/quiz_status"]);
+const COMMANDS = {
+  "/pdfs": ["فهرست فایل‌های PDF", "List PDFs"],
+  "/quiz_status": ["وضعیت آخرین آزمون", "Show the latest quiz status"],
+  "/pdf_disable": ["غیرفعال کردن PDF با شمارهٔ فایل", "Disable a PDF by ID"],
+  "/pdf_enable": ["فعال کردن PDF با شمارهٔ فایل", "Enable a PDF by ID"],
+};
 const PDF_ID = /^[1-9]\d{0,14}$/u;
 const PAGE_SIZE = 8;
 
 export function adminChat(env) {
   return [env.QUIZ_ADMIN_CHAT_ID, env.PDF_UPLOAD_CHAT_ID]
     .find((id) => id && !env.TELEGRAM_BOT_TOKEN?.startsWith(`${id}:`));
+}
+
+export function adminCommands(english) {
+  const menu = { "/start": ["نمایش شناسهٔ تلگرام", "Show your Telegram ID"], ...COMMANDS };
+  return Object.entries(menu).map(([name, labels]) => ({ command: name.slice(1), description: labels[Number(english)] }));
 }
 
 export function privateCommand(update, env) {
@@ -14,7 +24,7 @@ export function privateCommand(update, env) {
   const [name, ...args] = message.text.trim().split(/\s+/u);
   const chatId = String(message.chat.id);
   const isAdmin = chatId === String(adminChat(env));
-  if (name === "/start" || (isAdmin && COMMANDS.has(name))) {
+  if (name === "/start" || (isAdmin && Object.hasOwn(COMMANDS, name))) {
     return { name, args, chatId, messageId: message.message_id, isAdmin };
   }
 }
@@ -83,7 +93,11 @@ export function runPrivateCommand(command, library, state, english) {
   if (name === "/pdfs" && (!args.length || (args.length === 1 && PDF_ID.test(id)))) {
     return listPdfs(library, Number(id ?? 0), english);
   }
-  if ((name === "/pdf_disable" || name === "/pdf_enable") && args.length === 1 && PDF_ID.test(id)) {
+  if (name === "/pdf_disable" || name === "/pdf_enable") {
+    if (args.length !== 1 || !PDF_ID.test(id)) {
+      return english ? `Find the PDF ID with /pdfs, then send ${name} 2 to act on PDF #2.` :
+        `شمارهٔ فایل را با /pdfs پیدا کن. مثلاً برای فایل شمارهٔ ۲ بفرست ${name} 2`;
+    }
     const disabled = name === "/pdf_disable";
     const row = library.setDisabled(Number(id), disabled);
     if (!row) return english ? `PDF #${id} was not found.` : `PDF شمارهٔ ${id} پیدا نشد.`;
