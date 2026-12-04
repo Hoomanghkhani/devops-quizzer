@@ -1,8 +1,8 @@
 # DevOps Quizzer
 
-Turn a PDF into a native Telegram quiz with four answers and one correct choice. Gemini reads the PDF when available, with Cloudflare Workers AI as a fallback. The poll description names the source PDF. The answer explanation identifies the physical PDF page and a supporting heading, label, or passage. Telegram shows the explanation after an incorrect answer or when the reader taps the light-bulb icon. Questions are in Persian by default.
+Turn a PDF into a native Telegram quiz with four answers and one correct choice. Gemini reads the PDF when available, with Cloudflare Workers AI as a fallback. Both paths check that the supporting passage appears on the cited physical PDF page before publishing. The poll description names the PDF, and the answer explanation includes the page number and a short excerpt. Telegram shows the explanation after an incorrect answer or when the reader taps the light-bulb icon. Questions are in Persian by default.
 
-Uploading a PDF adds it to the quiz library. Each scheduled run chooses a random PDF from that library and publishes one question. When the selected PDF is unreadable or too large, the Worker tries another source for that run. Temporary AI failures can be retried up to twice. The example Cron Trigger runs hourly on the hour in UTC. Use `30 * * * *` for the top of each hour in Tehran.
+Uploading a PDF adds it to the quiz library and sends a receipt with its library ID. Each scheduled run picks a random active PDF, giving priority to files that have gone at least six hours without a published quiz. Invalid, oversized, or unavailable files are taken out of rotation until reuploaded or enabled by the admin. Unreadable PDFs are paused for 24 hours. The Worker tries another active PDF in the same run. Temporary download and AI failures can be retried up to twice. The example Cron Trigger runs hourly on the hour in UTC. Use `30 * * * *` for the top of each hour in Tehran.
 
 ## Deploy
 
@@ -36,6 +36,7 @@ Set these in Worker variables or secrets. Run `npx wrangler secret put NAME` to 
 | `GEMINI_MODELS` | Up to four comma-separated model IDs, tried in order. The default is `gemini-4-hydrogen,gemini-3.8-flash,gemini-3.6-flash`. For more demanding material, put `gemini-4-carbon` first if it is available to your project. Access, quotas, and pricing depend on the Gemini project. [Google model catalog](https://aistudio.google.com/docs/models) |
 | `CLOUDFLARE_AI_MODEL` | Workers AI text model used when Gemini fails or its key is absent. Defaults to `@cf/openai/gpt-oss-20b`. Use a model with structured output support. [Workers AI model catalog](https://developers.cloudflare.com/workers-ai/models/) |
 | `QUIZ_ADMIN_TOKEN` | An optional separate secret for `POST /test`. Generate a different value with `openssl rand -hex 32`. |
+| `QUIZ_ADMIN_CHAT_ID` | Numeric ID of the admin's private chat for library commands and failure alerts. Defaults to `PDF_UPLOAD_CHAT_ID` when set. The admin must start the bot first. |
 
 An authenticated manual test picks a PDF from the same library and publishes a real poll. `202` means queued. `409` means an existing job is busy or there is no PDF. Put `QUIZ_ADMIN_TOKEN` in your local shell environment and use the worker origin as `WORKER_ORIGIN`.
 
@@ -43,6 +44,19 @@ An authenticated manual test picks a PDF from the same library and publishes a r
 printf 'Authorization: Bearer %s\n' "$QUIZ_ADMIN_TOKEN" |
   curl --fail-with-body -sS -X POST -H @- "$WORKER_ORIGIN/test"
 ```
+
+### Manage the library in Telegram
+
+Send these commands in the configured private admin chat.
+
+| Command | Behavior |
+| --- | --- |
+| `/pdfs` | Show PDF names, numeric IDs, and current status. Use the command at the bottom of the reply to see the next page. |
+| `/pdf_disable 12` | Take PDF 12 out of rotation. Its history stays in the library. |
+| `/pdf_enable 12` | Return PDF 12 to rotation. |
+| `/quiz_status` | Show any pending run and the last result, including the Telegram message ID after confirmed delivery. |
+
+The bot alerts the private admin on the third consecutive scheduled failure. If Telegram cannot confirm the alert, the next scheduled failure retries it. A successful scheduled quiz starts the count over. If Telegram's response to a quiz is lost, the bot marks delivery as unconfirmed and keeps that attempt out of the question history. Check the channel before starting a manual run.
 
 ### Polling when Telegram cannot reach the webhook
 
@@ -61,9 +75,9 @@ To import the original PDF pool, add the existing KV namespace as an optional ro
 ## Limits and privacy
 
 - The hosted Telegram Bot API can download PDFs up to 20 MB. Gemini supports PDFs up to 1,000 pages. Text and readable scans are supported. Unlock encrypted PDFs before uploading, and split oversized documents. [Telegram file limits](https://core.telegram.org/bots/api#getfile) · [Gemini document processing](https://aistudio.google.com/docs/document-processing)
-- The Workers AI fallback samples up to 18 physical PDF pages and checks that the citation appears on the cited page. For image-only PDFs it tries OCR on up to two sampled pages with full-page embedded images. Some scans need a searchable OCR layer or a smaller image. Workers AI includes 10,000 Neurons per day in its free allocation. Workers Paid bills usage above that allocation. [Workers AI pricing](https://developers.cloudflare.com/workers-ai/platform/pricing/) · [OCR model](https://developers.cloudflare.com/workers-ai/models/moondream3.1-9B-A2B/)
+- For Gemini quizzes, the Worker checks the cited page against the PDF text and can use Workers AI OCR on that page if needed. The Workers AI generation fallback samples up to 18 physical PDF pages. It tries OCR on up to two sampled pages for image-only PDFs. Some scans and PDFs with damaged text layers need a searchable OCR layer. Workers AI includes 10,000 Neurons per day in its free allocation. Workers Paid bills usage above that allocation. [Workers AI pricing](https://developers.cloudflare.com/workers-ai/platform/pricing/) · [OCR model](https://developers.cloudflare.com/workers-ai/models/moondream3.1-9B-A2B/)
 - The Worker persists Telegram file references, original PDF file names when provided, and a short question history. It sends PDFs to Google through the Files API, sets `store: false` on Gemini interactions, and attempts to delete temporary files after processing. Google expires Files API uploads after 48 hours. Review Google's data terms for your billing tier before uploading sensitive documents. [Gemini Files API](https://aistudio.google.com/docs/files) · [Gemini API terms](https://ai.google.dev/gemini-api/terms)
-- When the fallback runs, Workers AI receives the extracted page excerpts or the sampled page images used for OCR. [Workers AI data usage](https://developers.cloudflare.com/workers-ai/platform/data-usage/)
+- Workers AI receives extracted page excerpts when it generates a quiz, or the page images it transcribes for OCR. [Workers AI data usage](https://developers.cloudflare.com/workers-ai/platform/data-usage/)
 - The webhook uses a shared secret and accepts PDFs from the configured source chat only. Keep credentials in Worker secrets or a gitignored `.dev.vars`. The public health endpoint returns only the service's liveness. `POST /test` requires a separate secret.
 
 ## Local checks
@@ -74,8 +88,8 @@ npm test
 npm run check
 ```
 
-The tests emulate the Worker and Durable Object locally and mock Telegram and Gemini. Run the deployment smoke test above to confirm that your Telegram account and Gemini project can publish a quiz.
+The tests emulate the Worker and Durable Object locally and mock Telegram, Gemini, and Workers AI. They cover Persian references, scan verification, and confirmed and unconfirmed delivery. Run the deployment smoke test above to confirm that your Telegram account and AI providers can publish a quiz.
 
 ## راه‌اندازی سریع
 
-در Cloudflare نام Worker را در `wrangler.jsonc` تنظیم کنید و Secretها را طبق مراحل بالا بگذارید. سپس webhook را ثبت کنید یا polling را راه بیندازید. چند PDF متنی یا اسکن خوانا در کانال بفرستید. ربات باید ادمین کانال و مجاز به ارسال پیام باشد. PDFها به فهرست اضافه می‌شوند و برای هر آزمون ساعتی یکی تصادفی انتخاب می‌شود. برای شروع آزمون سرِ ساعت تهران، Cron را روی `30 * * * *` بگذارید. اگر می‌خواهید PDF را خصوصی به ربات بدهید و آزمون در کانال منتشر شود، `PDF_UPLOAD_CHAT_ID` را با شناسه عددی چت خصوصی تنظیم کنید.
+در Cloudflare نام Worker را در `wrangler.jsonc` تنظیم کنید و Secretها را طبق مراحل بالا بگذارید. سپس webhook را ثبت کنید یا polling را راه بیندازید. چند PDF متنی یا اسکن خوانا در کانال بفرستید. ربات باید ادمین کانال و مجاز به ارسال پیام باشد. برای شروع آزمون سرِ ساعت تهران، Cron را روی `30 * * * *` بگذارید. با `PDF_UPLOAD_CHAT_ID` می‌توانید فایل‌ها را خصوصی بفرستید و آزمون‌ها را در کانال منتشر کنید. برای فرمان‌های مدیریت و هشدارها، شناسهٔ چت خصوصی ادمین را در `QUIZ_ADMIN_CHAT_ID` بگذارید. اگر `PDF_UPLOAD_CHAT_ID` تنظیم شده باشد، همان چت به‌طور پیش‌فرض برای مدیریت استفاده می‌شود.

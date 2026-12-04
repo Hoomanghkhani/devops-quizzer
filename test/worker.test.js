@@ -17,7 +17,19 @@ const bundle = buildSync({
       import worker, { QuizRoom as AppQuizRoom } from './index.js';
       export default worker;
       export class QuizRoom extends AppQuizRoom {
+        constructor(ctx, env) {
+          if (env.LEGACY_SQL && !ctx.storage.sql.exec('PRAGMA table_info(pdf_sources)').toArray().length) {
+            ctx.storage.sql.exec('CREATE TABLE pdf_sources (id INTEGER PRIMARY KEY, file_id TEXT NOT NULL UNIQUE, file_unique_id TEXT UNIQUE, file_name TEXT, file_size INTEGER NOT NULL, upload_chat_id TEXT, message_id INTEGER NOT NULL, recent_questions TEXT NOT NULL)');
+            ctx.storage.sql.exec('INSERT INTO pdf_sources VALUES (?, ?, ?, ?, 0, NULL, 0, ?), (?, ?, NULL, ?, 0, NULL, 0, ?)',
+              3, 'canonical', 'same-pdf', 'canonical.pdf', '["Canonical question"]',
+              7, 'legacy', 'legacy.pdf', '["Legacy question"]');
+          }
+          super(ctx, env);
+        }
         seedLegacyState(state) { return this.ctx.storage.put('quiz', state); }
+        quizState() { return this.ctx.storage.kv.get('quiz'); }
+        quizIdle() { return !this.running && !this.ctx.storage.kv.get('quiz')?.pending; }
+        recoverQuiz() { return this.alarm(); }
       }
     `,
     resolveDir: modulesRoot,
@@ -31,23 +43,41 @@ const bundle = buildSync({
 }).outputFiles[0].text;
 
 const sourceExcerpt = "A semaphore limits how many workers hold permits at the same time.";
+const persianExcerpt = "سمافور تعداد پردازش‌ها را محدود می‌کند";
 
 function pdfStream(content, metadata = "") {
   return `<< /Length ${content.length} ${metadata} >>\nstream\n${content}\nendstream`;
 }
 
-function pdfFixture(scanned) {
+function persianContent(text) {
+  const characters = [...new Set(text)];
+  const code = (character) => (characters.indexOf(character) + 32).toString(16).padStart(2, "0");
+  const encoded = text.split(" ").map((word) => [...word].reverse().map(code).join("")).join(code(" "));
+  const map = characters.map((character) => `<${code(character)}> <${character.codePointAt(0).toString(16).padStart(4, "0")}>`).join("\n");
+  const unicodeMap = `/CIDInit /ProcSet findresource begin 12 dict begin begincmap
+  /CMapName /Fixture def /CMapType 2 def
+  1 begincodespacerange <00> <ff> endcodespacerange
+  ${characters.length} beginbfchar\n${map}\nendbfchar
+  endcmap CMapName currentdict /CMap defineresource pop end end`;
+  return { text: `<${encoded}>`, unicodeMap };
+}
+
+function pdfFixture(id) {
+  const scanned = id === "scan-fixture";
+  const persian = id === "persian-text" ? persianContent(persianExcerpt) : null;
+  const text = persian?.text ?? `(${sourceExcerpt})`;
   const objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",
     "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
     "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 4 0 R >>",
     pdfStream(""),
     `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << ${scanned ? "/XObject << /Scan 7 0 R >>" : "/Font << /F1 7 0 R >>"} >> /Contents 6 0 R >>`,
-    pdfStream(scanned ? "q 500 0 0 500 40 220 cm /Scan Do Q" : `BT /F1 14 Tf 40 745 Td (${sourceExcerpt}) Tj ET`),
+    pdfStream(scanned ? "q 500 0 0 500 40 220 cm /Scan Do Q" : `BT /F1 14 Tf 40 745 Td ${text} Tj ET`),
     scanned ? pdfStream(`${"aa".repeat(320 * 40)}>`, "/Type /XObject /Subtype /Image /Width 320 /Height 320 /BitsPerComponent 1 /ColorSpace /DeviceGray /Filter /ASCIIHexDecode")
-      : "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+      : `<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica ${persian ? "/ToUnicode 8 0 R" : ""} >>`,
   ];
-  let pdf = "%PDF-1.4\n";
+  if (persian) objects.push(pdfStream(persian.unicodeMap));
+  let pdf = `%PDF-1.4\n%${id}\n`;
   const offsets = objects.map((object, index) => {
     const offset = pdf.length;
     pdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
@@ -56,14 +86,15 @@ function pdfFixture(scanned) {
   return `${pdf}xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.join("")}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${pdf.length}\n%%EOF\n`;
 }
 
-const aiMock = `
+const aiMock = (ocrExcerpt) => `
 import { WorkerEntrypoint } from 'cloudflare:workers';
 export default class extends WorkerEntrypoint {
   async run(model, payload) {
     const source = ${JSON.stringify(sourceExcerpt)};
     if (model === '@cf/moondream/moondream3.1-9B-A2B') {
       if (!payload.image.startsWith('data:image/png;base64,iVBOR')) throw new Error('Expected PNG for OCR');
-      const events = [source.slice(0, 25), source.slice(25)].map(answer => 'data: ' + JSON.stringify({ chunk:{answer} }) + '\\n\\n').join('');
+      const transcription = ${JSON.stringify(ocrExcerpt)};
+      const events = [transcription.slice(0, 25), transcription.slice(25)].map(answer => 'data: ' + JSON.stringify({ chunk:{answer} }) + '\\n\\n').join('');
       return new Response(events).body;
     }
     const prompt = payload.messages.at(-1).content;
@@ -75,8 +106,12 @@ export default class extends WorkerEntrypoint {
   }
 };`;
 
-function initialize(t, { bindings = {}, generate, legacy = false, telegramUpdates = [], workersAi = false, beforeDownload } = {}) {
-  const calls = { downloads: [], models: [], polls: [], warnings: [], offsets: [], deletes: 0 };
+function geminiResponse(quiz) {
+  return Response.json({ status: "completed", steps: [{ type: "model_output", content: [{ type: "text", text: JSON.stringify(quiz) }] }] });
+}
+
+function initialize(t, { bindings = {}, generate, sendPoll, sendMessage, legacy = false, telegramUpdates = [], workersAi = false, ocrExcerpt = sourceExcerpt, beforeDownload } = {}) {
+  const calls = { downloads: [], models: [], polls: [], messages: [], warnings: [], offsets: [], deletes: 0 };
   let uploadedPdf;
 
   const worker = {
@@ -110,15 +145,20 @@ function initialize(t, { bindings = {}, generate, legacy = false, telegramUpdate
         }
         if (pathname.includes("/documents/")) {
           const id = pathname.split("/").at(-1).replace(/\.pdf$/, "");
-          if (id === "text-fixture" || id === "scan-fixture") return new Response(pdfFixture(id === "scan-fixture"));
-          return new Response(id === "broken" ? "not a PDF" : `%PDF-1.6\n${id}`);
+          return new Response(id === "broken" ? "not a PDF" : pdfFixture(id));
         }
         if (pathname.endsWith("/sendPoll")) {
           calls.polls.push(await request.json());
+          const specialResponse = await sendPoll?.(calls.polls.length);
+          if (specialResponse) return specialResponse;
           return Response.json({ ok: true, result: { message_id: 21 } });
         }
         if (pathname.endsWith("/sendMessage")) {
-          calls.warnings.push(await request.json());
+          const message = await request.json();
+          calls.messages.push(message);
+          if (!message.reply_parameters) calls.warnings.push(message);
+          const specialResponse = await sendMessage?.(message, calls.warnings.length);
+          if (specialResponse) return specialResponse;
           return Response.json({ ok: true, result: { message_id: 22 } });
         }
       }
@@ -128,7 +168,7 @@ function initialize(t, { bindings = {}, generate, legacy = false, telegramUpdate
             assert.equal(request.headers.get("x-goog-api-key"), "test-gemini-key");
             return new Response(null, { headers: { "x-goog-upload-url": `${google}${pathname}?upload_id=mock` } });
           }
-          uploadedPdf = (await request.text()).split("\n")[1];
+          uploadedPdf = (await request.text()).split("\n")[1].slice(1);
           return Response.json({ file: { name: "files/mock", state: "ACTIVE" } });
         }
         if (pathname === "/v1beta/files/mock" && request.method === "DELETE") {
@@ -146,9 +186,9 @@ function initialize(t, { bindings = {}, generate, legacy = false, telegramUpdate
           const quiz = {
             status: "ok", question: `Question from ${uploadedPdf}?`,
             options: ["First", "Second", "Third", "Fourth"], correctOption: 1,
-            explanation: "Evidence in the source", sourcePage: 12, sourceSection: "Examples, paragraph 2",
+            explanation: "Evidence in the source", sourcePage: 2, sourceSection: "A semaphore limits how many workers hold permits",
           };
-          return Response.json({ status: "completed", steps: [{ type: "model_output", content: [{ type: "text", text: JSON.stringify(quiz) }] }] });
+          return geminiResponse(quiz);
         }
       }
       throw new Error(`Unexpected outbound call: ${request.method} ${host}`);
@@ -156,7 +196,7 @@ function initialize(t, { bindings = {}, generate, legacy = false, telegramUpdate
   };
   const workers = workersAi ? [
     { ...worker, serviceBindings: { AI: "test-ai" } },
-    { name: "test-ai", compatibilityDate: "2026-11-18", modules: true, script: aiMock },
+    { name: "test-ai", compatibilityDate: "2026-11-18", modules: true, script: aiMock(ocrExcerpt) },
   ] : [worker];
   const runtime = new Miniflare(convertV4MiniflareOptions({ cf: false, unsafeTriggerHandlers: true, workers }));
   t.after(() => runtime.dispose());
@@ -177,6 +217,14 @@ function upload(runtime, file, messageId, options = {}) {
   });
 }
 
+function command(runtime, text, messageId, id = 123) {
+  return runtime.dispatchFetch(`${origin}/telegram/webhook`, {
+    method: "POST",
+    headers: { "x-telegram-bot-api-secret-token": webhookSecret },
+    body: JSON.stringify({ message: { message_id: messageId, chat: { id, type: "private" }, text } }),
+  });
+}
+
 async function manual(runtime, token = adminToken) {
   return runtime.dispatchFetch(`${origin}/test`, { method: "POST", headers: { authorization: `Bearer ${token}` } });
 }
@@ -191,7 +239,7 @@ function scheduled(runtime, cron) {
 
 async function waitFor(predicate) {
   for (let attempt = 0; attempt < 250; attempt++) {
-    if (predicate()) return;
+    if (await predicate()) return;
     await delay(20);
   }
   assert.fail("Timed out waiting for the Durable Object alarm");
@@ -239,7 +287,8 @@ test("keeps distinct PDFs, updates duplicate file references, and publishes one 
   assert.equal(quiz.correct_option_ids.length, 1);
   assert.equal(quiz.options[quiz.correct_option_ids[0]].text, "Second");
   assert.equal(quiz.description, `منبع: ${calls.downloads.at(-1)}.pdf`);
-  assert.equal(quiz.explanation, "Evidence in the source\nصفحه 12 • Examples, paragraph 2");
+  assert.equal(quiz.explanation, "Evidence in the source\nصفحه 2 • A semaphore limits how many workers hold permits");
+  assert.notEqual(calls.downloads[0], calls.downloads[1]);
   assert.equal(calls.deletes, 2);
 });
 
@@ -265,6 +314,9 @@ test("tries another catalog PDF when the selected one is corrupt", async (t) => 
   assert.deepEqual(calls.downloads, ["broken", "source"]);
   assert.equal(calls.polls[0].chat_id, String(chatId));
   assert.deepEqual(calls.warnings, []);
+  assert.equal((await manual(runtime)).status, 202);
+  await waitFor(() => calls.polls.length === 2);
+  assert.deepEqual(calls.downloads, ["broken", "source", "source"]);
 });
 
 test("adds new uploads to the library without interrupting an hourly quiz", async (t) => {
@@ -317,18 +369,21 @@ test("polling stores all three authorized PDFs and waits for the hourly trigger"
     { update_id: 66, message: { message_id: 12, chat: { id: chatId, type: "supergroup" }, document: { file_id: "two", file_name: "two.pdf" } } },
     { update_id: 67, message: { message_id: 13, chat: { id: 42, type: "supergroup" }, document: { file_id: "foreign", file_name: "foreign.pdf" } } },
     { update_id: 68, message: { message_id: 14, chat: { id: chatId, type: "supergroup" }, document: { file_id: "three", file_name: "three.pdf" } } },
+    { update_id: 69, message: { message_id: 15, chat: { id: 123, type: "private" }, text: "/pdf_disable 2" } },
   ];
-  const { runtime, calls } = initialize(t, { telegramUpdates });
+  const { runtime, calls } = initialize(t, { telegramUpdates, bindings: { QUIZ_ADMIN_CHAT_ID: "123" } });
   assert.equal((await scheduled(runtime, "* * * * *")).status, 200);
   assert.equal((await scheduled(runtime, "* * * * *")).status, 200);
-  assert.deepEqual(calls.offsets, [undefined, 69]);
+  assert.deepEqual(calls.offsets, [undefined, 70]);
   assert.deepEqual(calls.downloads, []);
   assert.equal(await (await quizRoom(runtime)).catalogSize(), 3);
   assert.equal((await scheduled(runtime, "30 * * * *")).status, 200);
   await waitFor(() => calls.polls.length === 1);
   assert.equal(calls.downloads.length, 1);
-  assert.ok(["one", "two", "three"].includes(calls.downloads[0]));
+  assert.ok(["one", "three"].includes(calls.downloads[0]));
   assert.equal(calls.polls[0].description, `منبع: ${calls.downloads[0]}.pdf`);
+  await waitFor(() => calls.messages.length === 4);
+  assert.match(calls.messages.find((message) => message.chat_id === "123").text, /غیرفعال شد/);
 });
 
 test("keeps the hourly quiz queued after a Gemini outage while storing later uploads", async (t) => {
@@ -369,4 +424,159 @@ test("uses Workers AI OCR for an image-only PDF while retaining its page index",
   await waitFor(() => calls.polls.length === 1);
   assert.deepEqual(calls.models, []);
   assert.match(calls.polls[0].explanation, /صفحه 2 • A semaphore limits/);
+});
+
+const persianQuiz = {
+  status: "ok", question: "سمافور چه کاری انجام می‌دهد؟",
+  options: ["تعداد پردازش‌ها را محدود می‌کند", "خطاها را ثبت می‌کند", "حافظه را پاک می‌کند", "داده‌ها را کپی می‌کند"],
+  correctOption: 0, explanation: "سمافور تعداد پردازش‌ها را محدود می‌کند.",
+  sourcePage: 2, sourceSection: persianExcerpt,
+};
+
+test("Gemini verifies Persian evidence on the cited physical page before publishing", async (t) => {
+  const { runtime, calls } = initialize(t, {
+    generate({ model }) {
+      const wrongPage = model === "gemini-4-hydrogen";
+      const inventedPassage = model === "gemini-3.8-flash";
+      return geminiResponse({
+        ...persianQuiz,
+        sourcePage: wrongPage ? 1 : 2,
+        sourceSection: inventedPassage ? "سمافور تمام پردازش‌ها را متوقف می‌کند" : persianExcerpt,
+      });
+    },
+  });
+  await upload(runtime, "persian-text", 1);
+  assert.equal((await manual(runtime)).status, 202);
+  await waitFor(() => calls.polls.length === 1);
+  assert.equal(calls.models.length, 3);
+  const poll = calls.polls[0];
+  assert.ok(poll.explanation.endsWith(`صفحه 2 • ${persianExcerpt}`));
+  assert.equal(poll.options[poll.correct_option_ids[0]].text, "تعداد پردازش‌ها را محدود می‌کند");
+});
+
+test("Gemini accepts a scanned page when OCR confirms its Persian passage", async (t) => {
+  const { runtime, calls } = initialize(t, {
+    workersAi: true, ocrExcerpt: persianExcerpt, generate: () => geminiResponse(persianQuiz),
+  });
+  await upload(runtime, "scan-fixture", 1);
+  assert.equal((await manual(runtime)).status, 202);
+  await waitFor(() => calls.polls.length === 1);
+  assert.deepEqual(calls.models, ["gemini-4-hydrogen"]);
+  assert.ok(calls.polls[0].explanation.endsWith(`صفحه 2 • ${persianExcerpt}`));
+});
+
+test("upload receipts and catalog controls work only once per authorized Telegram message", async (t) => {
+  const { runtime, calls } = initialize(t, { bindings: { QUIZ_ADMIN_CHAT_ID: "123" } });
+  await upload(runtime, "source", 1);
+  await upload(runtime, "source", 1);
+  await waitFor(() => calls.messages.length === 1);
+  assert.match(calls.messages[0].text, /source\.pdf.*#1/);
+  assert.equal(calls.messages[0].chat_id, String(chatId));
+
+  await command(runtime, "/pdf_disable 1", 7, 42);
+  await command(runtime, "/pdfs", 7);
+  await waitFor(() => calls.messages.length === 2);
+  assert.match(calls.messages[1].text, /#1 source\.pdf.*فعال/);
+  assert.equal(calls.messages[1].chat_id, "123");
+
+  await command(runtime, "/pdf_disable 1", 8);
+  await waitFor(() => calls.messages.length === 3);
+  assert.deepEqual(await (await manual(runtime)).json(), { status: "no_pdf" });
+  await upload(runtime, "new-ref", 2, { uniqueId: "source" });
+  assert.deepEqual(await (await manual(runtime)).json(), { status: "no_pdf" });
+  await command(runtime, "/pdf_enable 1", 9);
+  await command(runtime, "/pdf_disable 1", 8);
+  assert.equal((await manual(runtime)).status, 202);
+  await waitFor(() => calls.polls.length === 1);
+  assert.deepEqual(calls.downloads, ["new-ref"]);
+  assert.equal(calls.messages.filter((message) => message.reply_parameters?.message_id === 8).length, 1);
+});
+
+test("upgrades the previous SQLite library and keeps catalog IDs, history, and manual disables when merging", async (t) => {
+  const prompts = [];
+  const { runtime, calls } = initialize(t, {
+    bindings: { LEGACY_SQL: "1", QUIZ_ADMIN_CHAT_ID: "123" },
+    generate(payload) { prompts.push(payload.input.at(-1).text); },
+  });
+  await command(runtime, "/pdf_disable 7", 10);
+  await upload(runtime, "legacy", 1, { uniqueId: "same-pdf" });
+  assert.equal(await (await quizRoom(runtime)).catalogSize(), 1);
+  assert.deepEqual(await (await manual(runtime)).json(), { status: "no_pdf" });
+  await command(runtime, "/pdf_enable 3", 11);
+  assert.equal((await manual(runtime)).status, 202);
+  await waitFor(() => calls.polls.length === 1);
+  assert.ok(prompts[0].endsWith('["Canonical question","Legacy question"]'));
+  await upload(runtime, "new", 2);
+  await waitFor(() => calls.messages.some((message) => message.text.includes("new.pdf") && message.text.includes("#8")));
+});
+
+test("only confirmed Telegram publications enter the recent question history", async (t) => {
+  const prompts = [];
+  const { runtime, calls } = initialize(t, {
+    bindings: { QUIZ_ADMIN_CHAT_ID: "123" },
+    generate(payload) { prompts.push(payload.input.at(-1).text); },
+    sendPoll(attempt) { if (attempt === 1) return Response.json({ ok: false }, { status: 503 }); },
+  });
+  await upload(runtime, "source", 1);
+  const room = await quizRoom(runtime);
+  assert.equal(await room.enqueueQuiz(), "queued");
+  await waitFor(async () => (await room.quizState()).lastResult?.status === "delivery_unknown");
+  await waitFor(() => room.quizIdle());
+  await command(runtime, "/quiz_status", 10);
+  await waitFor(() => calls.messages.some((message) => message.text.includes("وضعیت ارسال نامشخص")));
+  assert.equal(await room.enqueueQuiz(), "queued");
+  await waitFor(async () => (await room.quizState()).lastResult?.status === "published");
+  await waitFor(() => room.quizIdle());
+  assert.equal((await room.quizState()).lastResult.messageId, 21);
+  assert.ok(prompts[1].endsWith("[]"));
+  assert.equal(await room.enqueueQuiz(), "queued");
+  await waitFor(() => prompts.length === 3);
+  assert.ok(prompts[2].endsWith('["Question from source?"]'));
+});
+
+test("recovers an interrupted sendPoll as unconfirmed without reposting it", async (t) => {
+  const { runtime, calls } = initialize(t);
+  await upload(runtime, "source", 1);
+  const room = await quizRoom(runtime);
+  await room.seedLegacyState({ libraryMigrated: true, pending: {
+    id: "interrupted", reason: "scheduled", publishing: true, model: "gemini-4-hydrogen",
+    source: { id: 1, fileName: "source.pdf" },
+  } });
+  await room.recoverQuiz();
+  const state = await room.quizState();
+  assert.equal(state.pending, undefined);
+  assert.equal(state.lastResult.status, "delivery_unknown");
+  assert.equal(state.scheduledFailures, 1);
+  assert.deepEqual(calls.downloads, []);
+  assert.deepEqual(calls.polls, []);
+});
+
+test("retries a rejected failure alert, sends one confirmed alert, and resets on quiz success", async (t) => {
+  const { runtime, calls } = initialize(t, {
+    bindings: { QUIZ_ADMIN_CHAT_ID: "123", QUIZ_LANGUAGE: "en" },
+    sendPoll(attempt) { if (attempt <= 5) return Response.json({ ok: false }, { status: 403 }); },
+    sendMessage(message, attempt) {
+      if (!message.reply_parameters && attempt === 1) return Response.json({ ok: false }, { status: 429 });
+    },
+  });
+  await upload(runtime, "source", 1);
+  const room = await quizRoom(runtime);
+  const firstHour = Date.UTC(2026, 11, 4);
+  for (let count = 1; count <= 5; count++) {
+    assert.equal(await room.enqueueQuiz(firstHour + count * 3_600_000), "queued");
+    await waitFor(async () => (await room.quizState()).scheduledFailures === count);
+    await waitFor(() => room.quizIdle());
+  }
+  assert.equal(calls.warnings.length, 2);
+  assert.equal(calls.warnings[0].chat_id, "123");
+  assert.match(calls.warnings[0].text, /3 scheduled quizzes/);
+  assert.equal(calls.warnings[1].chat_id, "123");
+  assert.match(calls.warnings[1].text, /4 scheduled quizzes/);
+  assert.equal((await room.quizState()).scheduledFailureAlerted, true);
+  assert.equal((await room.quizState()).lastResult.status, "failed");
+  assert.equal(await room.enqueueQuiz(firstHour + 6 * 3_600_000), "queued");
+  await waitFor(async () => (await room.quizState()).lastResult?.status === "published");
+  assert.equal((await room.quizState()).scheduledFailures, 0);
+  assert.equal((await room.quizState()).scheduledFailureAlerted, undefined);
+  assert.equal(calls.warnings.length, 2);
 });

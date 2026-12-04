@@ -24,6 +24,14 @@ export async function fetchProvider(url, options, code, timeout = 15_000) {
   }
 }
 
+export async function runWorkersAi(binding, model, input, failureCode) {
+  try {
+    return await binding.run(model, input);
+  } catch (error) {
+    throw new AppError(failureCode, error?.status ?? error?.statusCode);
+  }
+}
+
 export async function responseJson(response, code) {
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});

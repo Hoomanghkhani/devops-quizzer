@@ -1,5 +1,6 @@
 import { AppError, errorDetails, fetchProvider, responseJson } from "./http.js";
-import { parseQuiz, quizFields, quizInstruction, quizRequest } from "./quiz-output.js";
+import { pageText, scanPage } from "./pdf-source.js";
+import { citationMatches, parseQuiz, quizFields, quizInstruction, quizRequest } from "./quiz-output.js";
 
 const GOOGLE_API = "https://generativelanguage.googleapis.com";
 const DEFAULT_MODELS = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"];
@@ -76,7 +77,7 @@ async function readyPdf(file, uri, headers) {
   if (file.state !== "ACTIVE") throw new AppError("gemini_file_not_ready");
 }
 
-export async function makeQuiz(env, pdf, recentQuestions = []) {
+export async function makeQuiz(env, pdf, document, recentQuestions) {
   if (!env.GEMINI_API_KEY) throw new AppError("gemini_not_configured");
   const models = modelsFor(env);
   const headers = { "x-goog-api-key": env.GEMINI_API_KEY };
@@ -89,6 +90,8 @@ export async function makeQuiz(env, pdf, recentQuestions = []) {
       { type: "document", uri, mime_type: "application/pdf" },
       { type: "text", text: quizRequest(env, recentQuestions) },
     ];
+    const textPages = new Map();
+    const scannedPages = new Map();
     let lastError;
     let unusable = false;
     for (const model of models) {
@@ -105,8 +108,21 @@ export async function makeQuiz(env, pdf, recentQuestions = []) {
           }),
         }, "gemini_generate", 120_000);
         const quiz = parseGeminiQuiz(await responseJson(response, "gemini_generate"));
-        if (quiz) return { quiz, model };
-        unusable = true;
+        if (!quiz) {
+          unusable = true;
+          continue;
+        }
+
+        const { sourcePage, sourceSection } = quiz;
+        if (sourcePage > document.numPages) throw new AppError("gemini_invalid_citation");
+        if (!textPages.has(sourcePage)) textPages.set(sourcePage, await pageText(document, sourcePage).catch(() => ""));
+        if (citationMatches(textPages.get(sourcePage), sourceSection)) return { quiz, model };
+
+        if (env.AI) {
+          if (!scannedPages.has(sourcePage)) scannedPages.set(sourcePage, scanPage(document, sourcePage, env.AI));
+          if (citationMatches(await scannedPages.get(sourcePage), sourceSection)) return { quiz, model };
+        }
+        throw new AppError("gemini_invalid_citation");
       } catch (error) {
         lastError = error instanceof AppError ? error : new AppError("gemini_invalid_output");
         console.warn("Gemini attempt failed", { model, ...errorDetails(lastError) });

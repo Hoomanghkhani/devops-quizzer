@@ -3,6 +3,8 @@ import { makeCloudflareQuiz } from "./cloudflare-ai.js";
 import { makeQuiz as makeGeminiQuiz } from "./gemini.js";
 import { AppError, errorDetails, readBody, secretMatches } from "./http.js";
 import { PdfLibrary } from "./pdf-library.js";
+import { openPdf } from "./pdf-source.js";
+import { adminChat, adminCommand, runAdminCommand, uploadReceipt } from "./telegram-admin.js";
 import { downloadPdf, pdfName, pollOptions, telegram } from "./telegram.js";
 
 const STATE_KEY = "quiz";
@@ -10,19 +12,23 @@ const TELEGRAM_CURSOR_KEY = "telegram_cursor";
 const TELEGRAM_POLL_CRON = "* * * * *";
 const TELEGRAM_QUEUE_RETENTION_MS = 24 * 60 * 60 * 1000;
 const QUIZ_RETRY_DELAYS_MS = [30_000, 120_000];
+const QUARANTINE_MS = 24 * 60 * 60 * 1000;
+const SCHEDULED_FAILURE_ALERT_THRESHOLD = 3;
 const RETRYABLE_STAGES = new Set([
-  "gemini_upload", "gemini_file_status", "gemini_file_not_ready", "gemini_generate",
+  "telegram_getFile", "telegram_download",
+  "gemini_upload", "gemini_file_status", "gemini_file_not_ready", "gemini_generate", "gemini_invalid_citation",
   "cloudflare_ai_generate", "cloudflare_ai_ocr", "cloudflare_ai_invalid_output", "cloudflare_ai_invalid_citation",
 ]);
-const UNUSABLE_SOURCE_CODES = new Set([
-  "pdf_too_large", "invalid_pdf", "unusable_pdf", "cloudflare_pdf_unreadable", "telegram_file_unavailable",
-]);
+const INVALID_SOURCE_CODES = new Set(["pdf_too_large", "invalid_pdf", "telegram_file_unavailable"]);
+const UNREADABLE_SOURCE_CODES = new Set(["pdf_unreadable", "unusable_pdf"]);
 const MAX_UPDATE_BYTES = 64 * 1024;
 const CHAT_ID_PATTERN = /^-?[1-9]\d{0,15}$/;
+const PRIVATE_CHAT_ID_PATTERN = /^[1-9]\d{0,15}$/;
 
 function room(env) {
   if (!CHAT_ID_PATTERN.test(env.QUIZ_CHAT_ID) ||
-      (env.PDF_UPLOAD_CHAT_ID && !/^[1-9]\d{0,15}$/.test(env.PDF_UPLOAD_CHAT_ID)) ||
+      (env.PDF_UPLOAD_CHAT_ID && !PRIVATE_CHAT_ID_PATTERN.test(env.PDF_UPLOAD_CHAT_ID)) ||
+      (env.QUIZ_ADMIN_CHAT_ID && !PRIVATE_CHAT_ID_PATTERN.test(env.QUIZ_ADMIN_CHAT_ID)) ||
       !env.TELEGRAM_BOT_TOKEN || (!env.GEMINI_API_KEY && !env.AI)) {
     throw new AppError("service_not_configured");
   }
@@ -30,15 +36,20 @@ function room(env) {
 }
 
 async function makeQuiz(env, pdf, recentQuestions) {
-  if (env.GEMINI_API_KEY) {
-    try {
-      return await makeGeminiQuiz(env, pdf, recentQuestions);
-    } catch (error) {
-      if (!env.AI) throw error;
-      console.warn("Using Workers AI fallback", errorDetails(error));
+  const document = await openPdf(pdf);
+  try {
+    if (env.GEMINI_API_KEY) {
+      try {
+        return await makeGeminiQuiz(env, pdf, document, recentQuestions);
+      } catch (error) {
+        if (!env.AI) throw error;
+        console.warn("Using Workers AI fallback", errorDetails(error));
+      }
     }
+    return await makeCloudflareQuiz(env, document, recentQuestions);
+  } finally {
+    await document.loadingTask.destroy().catch(() => {});
   }
-  return makeCloudflareQuiz(env, pdf, recentQuestions);
 }
 
 function pdfUpload(update, env) {
@@ -67,6 +78,19 @@ function json(body, status = 200) {
   return Response.json(body, { status, headers: { "cache-control": "no-store" } });
 }
 
+function recordOutcome(state, reason, status, details) {
+  state.lastResult = { reason, status, at: Date.now(), ...details };
+  if (reason !== "scheduled") return 0;
+  if (status === "published") {
+    state.scheduledFailures = 0;
+    delete state.scheduledFailureAlerted;
+  }
+  if (status !== "failed" && status !== "delivery_unknown") return 0;
+  state.scheduledFailures = (state.scheduledFailures ?? 0) + 1;
+  return !state.scheduledFailureAlerted && state.scheduledFailures >= SCHEDULED_FAILURE_ALERT_THRESHOLD
+    ? state.scheduledFailures : 0;
+}
+
 export default {
   async fetch(request, env) {
     const { pathname } = new URL(request.url);
@@ -85,9 +109,7 @@ export default {
         } catch (error) {
           return error instanceof AppError ? json({ status: "too_large" }, 413) : json({ status: "invalid_json" }, 400);
         }
-        const quizRoom = room(env);
-        const source = pdfUpload(update, env);
-        if (source) await quizRoom.storeUploads([source]);
+        await room(env).handleTelegramUpdates([update]);
         return json({ status: "ok" });
       }
 
@@ -122,7 +144,7 @@ const failureMessages = {
   pdf_too_large: ["سقف دانلود تلگرام ۲۰ مگابایت است. لطفاً PDF را کوچک‌تر کنید.", "Telegram can download up to 20 MB. Please send a smaller PDF."],
   invalid_pdf: ["این فایل PDF معتبر نیست. لطفاً نسخه سالم را بفرستید.", "This file does not look like a PDF. Please send a valid copy."],
   unusable_pdf: ["سند برای ساخت سؤال قابل‌خواندن نیست یا محتوای کافی ندارد. نسخه بدون رمز و خوانا را بفرستید.", "The PDF is unreadable or has insufficient content. Please send a readable, unlocked copy."],
-  cloudflare_pdf_unreadable: ["متن کافی از این سند استخراج نشد. لطفاً PDF خوانا یا نسخه‌ای با لایهٔ متن قابل جست‌وجو بفرستید.", "The PDF yielded too little readable text. Please send a readable PDF or one with a searchable text layer."],
+  pdf_unreadable: ["متن کافی از این سند استخراج نشد. لطفاً PDF خوانا یا نسخه‌ای با لایهٔ متن قابل جست‌وجو بفرستید.", "The PDF yielded too little readable text. Please send a readable PDF or one with a searchable text layer."],
   telegram_file_unavailable: ["تلگرام نتوانست فایل را تحویل دهد. لطفاً PDF را دوباره بفرستید.", "Telegram could not return the file. Please upload the PDF again."],
   telegram_sendPoll: ["ارسال آزمون به تلگرام تأیید نشد. دسترسی ربات و پیام‌های کانال را بررسی کنید.", "Telegram did not confirm delivery. Check the bot's permissions and channel messages."],
 };
@@ -130,20 +152,44 @@ const failureMessages = {
 export class QuizRoom extends DurableObject {
   running = false;
   pollingTelegram = false;
+  sendingAlert = false;
 
   constructor(ctx, env) {
     super(ctx, env);
-    this.library = new PdfLibrary(ctx.storage.sql);
+    this.library = ctx.storage.transactionSync(() => new PdfLibrary(ctx.storage.sql));
   }
 
-  async storeUploads(sources) {
-    if (!sources.length) return 0;
+  async handleTelegramUpdates(updates) {
+    const actions = updates.map((update) => ({ source: pdfUpload(update, this.env), command: adminCommand(update, this.env) }))
+      .filter(({ source, command }) => source || command);
+    if (!actions.length) return 0;
     await this.#migrateLibrary();
-    return this.ctx.storage.transactionSync(() => {
+    const storage = this.ctx.storage;
+    const english = this.env.QUIZ_LANGUAGE === "en";
+    const messages = [];
+    const added = storage.transactionSync(() => {
       let added = 0;
-      for (const source of sources) if (this.library.save(source)) added++;
+      const state = storage.kv.get(STATE_KEY);
+      for (const { source, command } of actions) {
+        if (source) {
+          const saved = this.library.save(source);
+          if (!saved) continue;
+          if (saved.added) added++;
+          messages.push([source.chatId, uploadReceipt(source, saved, english), source.messageId]);
+        } else {
+          const key = `${command.chatId}:${command.messageId}`;
+          if (state.recentAdminMessages?.includes(key)) continue;
+          const text = runAdminCommand(command, this.library, state, english);
+          state.recentAdminMessages = [...(state.recentAdminMessages ?? []), key].slice(-128);
+          storage.kv.put(STATE_KEY, state);
+          messages.push([command.chatId, text, command.messageId]);
+        }
+      }
       return added;
     });
+    // The catalog and command changes are durable before attempting their Telegram replies.
+    if (messages.length) this.ctx.waitUntil(this.#sendReplies(messages));
+    return added;
   }
 
   async catalogSize() {
@@ -166,16 +212,13 @@ export class QuizRoom extends DurableObject {
       });
       if (!Array.isArray(updates)) throw new AppError("telegram_getUpdates");
       let nextOffset = 0;
-      const sources = [];
-      for (const update of updates) {
-        if (!Number.isSafeInteger(update?.update_id) || update.update_id < 0) continue;
+      const valid = updates.filter((update) => Number.isSafeInteger(update?.update_id) && update.update_id >= 0);
+      for (const update of valid) {
         nextOffset = Math.max(nextOffset, update.update_id + 1);
-        const source = pdfUpload(update, this.env);
-        if (source) sources.push(source);
       }
 
       // Persist every upload before acknowledging the batch in a later getUpdates call.
-      const added = await this.storeUploads(sources);
+      const added = await this.handleTelegramUpdates(valid);
       if (nextOffset) await storage.put(TELEGRAM_CURSOR_KEY, { offset: nextOffset, updatedAt: Date.now() });
       if (updates.length) console.info("Telegram updates polled", { received: updates.length, added });
       return { received: updates.length, added };
@@ -190,11 +233,17 @@ export class QuizRoom extends DurableObject {
     const state = storage.kv.get(STATE_KEY) ?? {};
     if (scheduledTime && scheduledTime <= (state.lastCronTime ?? 0)) return "already_queued";
     if (state.pending || this.running) return "busy";
-    const source = this.library.pick();
-    if (!source) return "no_pdf";
-
     const reason = scheduledTime ? "scheduled" : "manual";
     if (scheduledTime) state.lastCronTime = scheduledTime;
+    const source = this.library.pick();
+    if (!source) {
+      const unavailable = reason === "scheduled" && this.library.hasQuarantined();
+      const code = unavailable ? "no_usable_pdf" : undefined;
+      const alertCount = recordOutcome(state, reason, unavailable ? "failed" : "no_pdf", { code });
+      storage.kv.put(STATE_KEY, state);
+      if (alertCount) this.ctx.waitUntil(this.#sendFailureAlert(code, alertCount));
+      return "no_pdf";
+    }
     state.pending = { id: crypto.randomUUID(), source, reason, skipped: [] };
     await Promise.all([storage.put(STATE_KEY, state), storage.setAlarm(Date.now())]);
     return "queued";
@@ -245,6 +294,12 @@ export class QuizRoom extends DurableObject {
   }
 
   async #runQuiz(job) {
+    if (job.publishing) {
+      await this.#reportFailure(job, new AppError("telegram_sendPoll"), "delivery_unknown");
+      return;
+    }
+    if (!this.library.available(job.source.id)) return this.#skipDisabledSource(job);
+
     let result;
     try {
       const pdf = await downloadPdf(this.env, job.source);
@@ -254,76 +309,141 @@ export class QuizRoom extends DurableObject {
       const retryDelay = QUIZ_RETRY_DELAYS_MS[job.retryCount ?? 0];
       if (retryDelay && RETRYABLE_STAGES.has(code) && (status === 0 || status === 429 || status >= 500)) {
         const storage = this.ctx.storage;
-        const latest = await storage.get(STATE_KEY);
+        const latest = storage.kv.get(STATE_KEY);
         if (latest?.pending?.id !== job.id) return;
         const retryCount = (job.retryCount ?? 0) + 1;
-        latest.pending = { ...job, retryCount };
-        await Promise.all([storage.put(STATE_KEY, latest), storage.setAlarm(Date.now() + retryDelay)]);
+        const retryAt = Date.now() + retryDelay;
+        latest.pending = { ...job, retryCount, retryAt };
+        await Promise.all([storage.put(STATE_KEY, latest), storage.setAlarm(retryAt)]);
         console.warn("Quiz retry scheduled", { reason: job.reason, code, status, retryCount });
         return;
       }
-      if (UNUSABLE_SOURCE_CODES.has(code)) {
+      if (INVALID_SOURCE_CODES.has(code) || UNREADABLE_SOURCE_CODES.has(code)) {
         const nextJob = this.#tryAnotherPdf(job, code);
         if (nextJob) return nextJob;
       }
-      if (this.#finishJob(job)) await this.#reportFailure(job, error);
+      await this.#reportFailure(job, error);
       return;
     }
 
-    // Claim publication in storage before calling Telegram, which has no idempotency key.
-    if (!this.#finishJob(job, result.quiz.question)) return;
-    const chatId = this.env.QUIZ_CHAT_ID;
+    if (!this.library.available(job.source.id)) return this.#skipDisabledSource(job);
+
+    // Record the attempt before sending so a restarted alarm cannot publish the same quiz twice.
+    const storage = this.ctx.storage;
+    const state = storage.kv.get(STATE_KEY);
+    if (state?.pending?.id !== job.id) return;
+    const publication = { ...job, publishing: true, model: result.model };
+    state.pending = publication;
+    storage.kv.put(STATE_KEY, state);
+
+    let messageId;
     try {
-      await telegram(this.env, "sendPoll", {
-        chat_id: chatId,
+      const message = await telegram(this.env, "sendPoll", {
+        chat_id: this.env.QUIZ_CHAT_ID,
         ...pollOptions(result.quiz, this.env.QUIZ_LANGUAGE, job.source.fileName),
       });
-      console.info("Quiz published", { reason: job.reason, model: result.model });
+      messageId = message?.message_id;
+      if (!Number.isSafeInteger(messageId) || messageId < 1) throw new AppError("telegram_sendPoll");
     } catch (error) {
-      await this.#reportFailure(job, error);
+      const { status } = errorDetails(error);
+      const rejected = status >= 400 && status < 500 && status !== 408;
+      await this.#reportFailure(publication, error, rejected ? "failed" : "delivery_unknown");
+      return;
     }
+    this.#finishJob(publication, "published", { question: result.quiz.question, messageId });
+    console.info("Quiz published", { reason: job.reason, model: result.model });
+  }
+
+  #skipDisabledSource(job) {
+    const nextJob = this.#tryAnotherPdf(job);
+    if (!nextJob) this.#finishJob(job, "no_pdf", { code: "pdf_disabled" });
+    return nextJob;
   }
 
   #tryAnotherPdf(job, code) {
     const storage = this.ctx.storage;
-    const state = storage.kv.get(STATE_KEY);
-    if (state?.pending?.id !== job.id) return undefined;
-    const skipped = [...job.skipped, job.source.id];
-    const source = this.library.pick(skipped);
-    if (!source) return undefined;
-    state.pending = { id: job.id, source, reason: job.reason, skipped };
-    storage.kv.put(STATE_KEY, state);
-    console.warn("Trying another PDF", { reason: job.reason, code });
-    return state.pending;
-  }
-
-  #finishJob(job, question) {
-    const storage = this.ctx.storage;
     return storage.transactionSync(() => {
       const state = storage.kv.get(STATE_KEY);
-      if (state?.pending?.id !== job.id) return false;
-      delete state.pending;
-      if (question) this.library.remember(job.source, question);
+      if (state?.pending?.id !== job.id) return;
+      if (code) this.library.quarantine(job.source, code, UNREADABLE_SOURCE_CODES.has(code) ? Date.now() + QUARANTINE_MS : null);
+      const skipped = [...job.skipped, job.source.id];
+      const source = this.library.pick(skipped);
+      if (!source) return;
+      state.pending = { id: job.id, source, reason: job.reason, skipped };
       storage.kv.put(STATE_KEY, state);
-      return true;
+      console.warn("Trying another PDF", { reason: job.reason, code: code ?? "pdf_disabled" });
+      return state.pending;
     });
   }
 
-  async #reportFailure(job, error) {
+  #finishJob(job, status, { question, ...details } = {}) {
+    const storage = this.ctx.storage;
+    return storage.transactionSync(() => {
+      const state = storage.kv.get(STATE_KEY);
+      if (state?.pending?.id !== job.id) return;
+      delete state.pending;
+      const alertCount = recordOutcome(state, job.reason, status, { fileName: job.source.fileName, model: job.model, ...details });
+      if (status === "published") this.library.remember(job.source, question, state.lastResult.at);
+      storage.kv.put(STATE_KEY, state);
+      return { alertCount };
+    });
+  }
+
+  async #reportFailure(job, error, status = "failed") {
     const details = errorDetails(error);
-    console.warn("Quiz failed", { reason: job.reason, ...details });
-    if (job.reason === "scheduled") return;
+    const result = this.#finishJob(job, status, { code: details.code, httpStatus: details.status });
+    if (!result) return;
+    console.warn("Quiz failed", { reason: job.reason, outcome: status, ...details });
+    if (job.reason === "scheduled") {
+      if (result.alertCount) await this.#sendFailureAlert(details.code, result.alertCount);
+      return;
+    }
     const localized = failureMessages[details.code] ?? [
       "ساخت آزمون انجام نشد. تنظیمات و گزارش Worker را بررسی کنید.",
       "The quiz could not be generated. Check the Worker configuration and logs.",
     ];
+    await this.#sendMessage(adminChat(this.env) || this.env.QUIZ_CHAT_ID, localized[this.env.QUIZ_LANGUAGE === "en" ? 1 : 0]);
+  }
+
+  async #sendFailureAlert(code, count) {
+    const chat = adminChat(this.env);
+    if (!chat || this.sendingAlert) return;
+    const text = this.env.QUIZ_LANGUAGE === "en" ?
+      `${count} scheduled quizzes in a row failed. Latest code: ${code}. See /quiz_status.` :
+      `${count} نوبت زمان‌بندی‌شدهٔ آزمون پشت سر هم ناموفق بود. آخرین خطا ${code}. وضعیت را با /quiz_status ببینید.`;
+    this.sendingAlert = true;
+    try {
+      if (await this.#sendMessage(chat, text)) {
+        const storage = this.ctx.storage;
+        const state = storage.kv.get(STATE_KEY);
+        if (state.scheduledFailures >= count) {
+          state.scheduledFailureAlerted = true;
+          storage.kv.put(STATE_KEY, state);
+        }
+      }
+    } finally {
+      this.sendingAlert = false;
+    }
+  }
+
+  async #sendReplies(messages) {
+    for (const [chat, text, messageId] of messages) await this.#sendMessage(chat, text, messageId);
+  }
+
+  async #sendMessage(chat, text, messageId) {
     try {
       await telegram(this.env, "sendMessage", {
-        chat_id: this.env.PDF_UPLOAD_CHAT_ID ?? this.env.QUIZ_CHAT_ID,
-        text: localized[this.env.QUIZ_LANGUAGE === "en" ? 1 : 0],
+        chat_id: chat,
+        text,
+        ...(messageId && {
+          disable_notification: true,
+          reply_parameters: { message_id: messageId, allow_sending_without_reply: true },
+        }),
       });
+      return true;
     } catch (notificationError) {
-      console.warn("Failure notification could not be sent", errorDetails(notificationError));
+      console.warn("Telegram message could not be sent", errorDetails(notificationError));
+      return false;
     }
   }
 }

@@ -1,4 +1,5 @@
 import { AppError, fetchProvider, readBody, responseJson } from "./http.js";
+import { shortCitation } from "./quiz-output.js";
 
 export const MAX_PDF_BYTES = 20 * 1024 * 1024;
 const BOT_API = "https://api.telegram.org";
@@ -77,6 +78,6 @@ export function pollOptions(quiz, language, fileName) {
     description: `${sourceLabel}: ${source}`,
     options: order.map((index) => ({ text: quiz.options[index] })),
     correct_option_ids: [order.indexOf(quiz.correctOption)],
-    explanation: `${quiz.explanation}\n${pageLabel} ${quiz.sourcePage} • ${quiz.sourceSection}`,
+    explanation: `${quiz.explanation}\n${pageLabel} ${quiz.sourcePage} • ${shortCitation(quiz.sourceSection)}`,
   };
 }
